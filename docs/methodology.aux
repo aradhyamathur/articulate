@@ -1,0 +1,66 @@
+\relax 
+\providecommand\hyper@newdestlabel[2]{}
+\providecommand\HyField@AuxAddToFields[1]{}
+\providecommand\HyField@AuxAddToCoFields[2]{}
+\@writefile{toc}{\contentsline {section}{\numberline {1}Problem statement}{3}{section.1}\protected@file@percent }
+\@writefile{toc}{\contentsline {section}{\numberline {2}System overview}{3}{section.2}\protected@file@percent }
+\@writefile{lof}{\contentsline {figure}{\numberline {1}{\ignorespaces Pipeline. The UI can replace or correct the automatic landmarks and re-run the downstream stages.}}{3}{figure.caption.2}\protected@file@percent }
+\@writefile{toc}{\contentsline {section}{\numberline {3}Input preparation}{3}{section.3}\protected@file@percent }
+\@writefile{toc}{\contentsline {paragraph}{Solid repair.}{3}{section*.3}\protected@file@percent }
+\@writefile{toc}{\contentsline {paragraph}{Scale.}{4}{section*.4}\protected@file@percent }
+\@writefile{toc}{\contentsline {paragraph}{Analysis proxy.}{4}{section*.5}\protected@file@percent }
+\@writefile{toc}{\contentsline {section}{\numberline {4}Joint localisation}{4}{section.4}\protected@file@percent }
+\@writefile{toc}{\contentsline {subsection}{\numberline {4.1}Multi-view rendering and 2D keypoints}{4}{subsection.4.1}\protected@file@percent }
+\@writefile{toc}{\contentsline {subsection}{\numberline {4.2}Left/right synchronisation}{4}{subsection.4.2}\protected@file@percent }
+\@writefile{toc}{\contentsline {subsection}{\numberline {4.3}Robust triangulation}{4}{subsection.4.3}\protected@file@percent }
+\@writefile{toc}{\contentsline {subsection}{\numberline {4.4}Orientation hypotheses and skeleton plausibility}{4}{subsection.4.4}\protected@file@percent }
+\@writefile{lof}{\contentsline {figure}{\numberline {2}{\ignorespaces 2D keypoints (RTMPose-x) on 12 of the 36 renders of the armoured champion. Back views are mirrored by the detector and fixed by L/R synchronisation; wrong views are rejected by RANSAC.}}{5}{figure.caption.6}\protected@file@percent }
+\providecommand*\caption@xref[2]{\@setref\relax\@undefined{#1}}
+\newlabel{fig:dets}{{2}{5}{2D keypoints (RTMPose-x) on 12 of the 36 renders of the armoured champion. Back views are mirrored by the detector and fixed by L/R synchronisation; wrong views are rejected by RANSAC}{figure.caption.6}{}}
+\@writefile{toc}{\contentsline {subsection}{\numberline {4.5}Derived landmarks and medial refinement}{5}{subsection.4.5}\protected@file@percent }
+\@writefile{toc}{\contentsline {subsection}{\numberline {4.6}Sanity flags and manual annotation}{5}{subsection.4.6}\protected@file@percent }
+\@writefile{toc}{\contentsline {section}{\numberline {5}Joint specification}{5}{section.5}\protected@file@percent }
+\@writefile{lof}{\contentsline {figure}{\numberline {3}{\ignorespaces Triangulated and refined 3D skeleton of the champion, reprojected into six views (red: character's left, blue: right, green: spine).}}{6}{figure.caption.7}\protected@file@percent }
+\newlabel{fig:landmarks}{{3}{6}{Triangulated and refined 3D skeleton of the champion, reprojected into six views (red: character's left, blue: right, green: spine)}{figure.caption.7}{}}
+\@writefile{toc}{\contentsline {section}{\numberline {6}Volumetric segmentation}{6}{section.6}\protected@file@percent }
+\@writefile{toc}{\contentsline {subsection}{\numberline {6.1}Voxelisation}{6}{subsection.6.1}\protected@file@percent }
+\@writefile{toc}{\contentsline {subsection}{\numberline {6.2}Joint fields}{6}{subsection.6.2}\protected@file@percent }
+\@writefile{lof}{\contentsline {figure}{\numberline {4}{\ignorespaces Failure mode on a winged mecha: the legs and spine are recovered, but both arms are placed along the wings. The sanity check flags \texttt  {l/r\_elbow} and \texttt  {l/r\_wrist} (arm/leg ratio 1.42--1.50) for manual annotation.}}{7}{figure.caption.8}\protected@file@percent }
+\newlabel{fig:mecha}{{4}{7}{Failure mode on a winged mecha: the legs and spine are recovered, but both arms are placed along the wings. The sanity check flags \code {l/r\_elbow} and \code {l/r\_wrist} (arm/leg ratio 1.42--1.50) for manual annotation}{figure.caption.8}{}}
+\@writefile{toc}{\contentsline {paragraph}{Ball.}{7}{section*.9}\protected@file@percent }
+\@writefile{toc}{\contentsline {paragraph}{Hinge (three knuckles).}{7}{section*.10}\protected@file@percent }
+\@writefile{toc}{\contentsline {subsection}{\numberline {6.3}Joint-seeded watershed}{7}{subsection.6.3}\protected@file@percent }
+\@writefile{toc}{\contentsline {subsection}{\numberline {6.4}Joint zones, plane propagation and connectivity}{8}{subsection.6.4}\protected@file@percent }
+\@writefile{toc}{\contentsline {subsection}{\numberline {6.5}Region fields}{8}{subsection.6.5}\protected@file@percent }
+\newlabel{sec:fields}{{6.5}{8}{Region fields}{subsection.6.5}{}}
+\@writefile{toc}{\contentsline {paragraph}{Stem routing and anchor bosses.}{8}{section*.11}\protected@file@percent }
+\@writefile{toc}{\contentsline {subsection}{\numberline {6.6}Optional joint relief (action-figure style)}{8}{subsection.6.6}\protected@file@percent }
+\newlabel{sec:relief}{{6.6}{8}{Optional joint relief (action-figure style)}{subsection.6.6}{}}
+\@writefile{toc}{\contentsline {section}{\numberline {7}Exact geometry}{9}{section.7}\protected@file@percent }
+\@writefile{toc}{\contentsline {subsection}{\numberline {7.1}Part cutting}{9}{subsection.7.1}\protected@file@percent }
+\@writefile{toc}{\contentsline {subsection}{\numberline {7.2}Joint hardware}{9}{subsection.7.2}\protected@file@percent }
+\newlabel{sec:hardware}{{7.2}{9}{Joint hardware}{subsection.7.2}{}}
+\@writefile{toc}{\contentsline {paragraph}{Ball peg (neck, shoulders, wrists, hips, waist).}{9}{section*.12}\protected@file@percent }
+\@writefile{toc}{\contentsline {paragraph}{Hinge pin (elbows, knees).}{9}{section*.13}\protected@file@percent }
+\@writefile{toc}{\contentsline {paragraph}{Twist peg.}{9}{section*.14}\protected@file@percent }
+\@writefile{toc}{\contentsline {subsection}{\numberline {7.3}Stray shells}{9}{subsection.7.3}\protected@file@percent }
+\@writefile{toc}{\contentsline {subsection}{\numberline {7.4}Export}{10}{subsection.7.4}\protected@file@percent }
+\@writefile{toc}{\contentsline {section}{\numberline {8}Verification}{10}{section.8}\protected@file@percent }
+\@writefile{toc}{\contentsline {section}{\numberline {9}Results}{11}{section.9}\protected@file@percent }
+\@writefile{toc}{\contentsline {subsection}{\numberline {9.1}Armoured champion (12 joints)}{11}{subsection.9.1}\protected@file@percent }
+\@writefile{lot}{\contentsline {table}{\numberline {1}{\ignorespaces Joints of the champion (mm). The right wrist (holding the sword, $r_\text  {in}=1.39$\,mm) is too thin for a ball peg and falls back to a twist peg. The right shoulder's tilt is blocked by the pauldron geometry, not by the joint.}}{11}{table.caption.15}\protected@file@percent }
+\@writefile{lot}{\contentsline {table}{\numberline {2}{\ignorespaces Validation summary for the champion. The lost volume is the 0.25\,mm clearance between parts plus hidden internal hardware voids; no feature is missing.}}{11}{table.caption.16}\protected@file@percent }
+\@writefile{toc}{\contentsline {subsection}{\numberline {9.2}Effect of joint relief}{11}{subsection.9.2}\protected@file@percent }
+\@writefile{toc}{\contentsline {subsection}{\numberline {9.3}Winged mecha}{11}{subsection.9.3}\protected@file@percent }
+\@writefile{lof}{\contentsline {figure}{\numberline {5}{\ignorespaces Champion, 12 joints. Top: assembled parts (13 colours). Bottom: exploded along the joint chains, with the ball pegs on the pelvis (waist, hips) and chest (neck, shoulders) and the hinge pins visible.}}{12}{figure.caption.17}\protected@file@percent }
+\@writefile{lof}{\contentsline {figure}{\numberline {6}{\ignorespaces Joint close-ups (parts clipped to a box around the joint).}}{12}{figure.caption.18}\protected@file@percent }
+\@writefile{lot}{\contentsline {table}{\numberline {3}{\ignorespaces Joint relief on the champion. Every check still passes; the removal is booked as relief, not as lost features.}}{13}{table.caption.19}\protected@file@percent }
+\@writefile{lof}{\contentsline {figure}{\numberline {7}{\ignorespaces Left knee with relief: the seam opens towards the surface, allowing $-70^\circ $ instead of $-30^\circ $ flexion.}}{13}{figure.caption.20}\protected@file@percent }
+\@writefile{toc}{\contentsline {subsection}{\numberline {9.4}Lessons from development}{13}{subsection.9.4}\protected@file@percent }
+\@writefile{toc}{\contentsline {section}{\numberline {10}User interface}{14}{section.10}\protected@file@percent }
+\newlabel{sec:ui}{{10}{14}{User interface}{section.10}{}}
+\@writefile{lof}{\contentsline {figure}{\numberline {8}{\ignorespaces UI, Assembly tab, exploded view: hinge pins pulled out along their axes (orange arrows to the holes, labelled with the pin diameter) and snap arrows from each child's socket to its ball peg (magenta).}}{14}{figure.caption.21}\protected@file@percent }
+\@writefile{toc}{\contentsline {section}{\numberline {11}Limitations and future work}{15}{section.11}\protected@file@percent }
+\@writefile{toc}{\contentsline {section}{\numberline {A}Parameters}{15}{appendix.A}\protected@file@percent }
+\@writefile{toc}{\contentsline {section}{\numberline {B}Usage}{15}{appendix.B}\protected@file@percent }
+\gdef \@abspage@last{15}

@@ -1,0 +1,42 @@
+\contentsline {section}{\numberline {1}Problem statement}{3}{section.1}%
+\contentsline {section}{\numberline {2}System overview}{3}{section.2}%
+\contentsline {section}{\numberline {3}Input preparation}{3}{section.3}%
+\contentsline {paragraph}{Solid repair.}{3}{section*.3}%
+\contentsline {paragraph}{Scale.}{4}{section*.4}%
+\contentsline {paragraph}{Analysis proxy.}{4}{section*.5}%
+\contentsline {section}{\numberline {4}Joint localisation}{4}{section.4}%
+\contentsline {subsection}{\numberline {4.1}Multi-view rendering and 2D keypoints}{4}{subsection.4.1}%
+\contentsline {subsection}{\numberline {4.2}Left/right synchronisation}{4}{subsection.4.2}%
+\contentsline {subsection}{\numberline {4.3}Robust triangulation}{4}{subsection.4.3}%
+\contentsline {subsection}{\numberline {4.4}Orientation hypotheses and skeleton plausibility}{4}{subsection.4.4}%
+\contentsline {subsection}{\numberline {4.5}Derived landmarks and medial refinement}{5}{subsection.4.5}%
+\contentsline {subsection}{\numberline {4.6}Sanity flags and manual annotation}{5}{subsection.4.6}%
+\contentsline {section}{\numberline {5}Joint specification}{5}{section.5}%
+\contentsline {section}{\numberline {6}Volumetric segmentation}{6}{section.6}%
+\contentsline {subsection}{\numberline {6.1}Voxelisation}{6}{subsection.6.1}%
+\contentsline {subsection}{\numberline {6.2}Joint fields}{6}{subsection.6.2}%
+\contentsline {paragraph}{Ball.}{7}{section*.9}%
+\contentsline {paragraph}{Hinge (three knuckles).}{7}{section*.10}%
+\contentsline {subsection}{\numberline {6.3}Joint-seeded watershed}{7}{subsection.6.3}%
+\contentsline {subsection}{\numberline {6.4}Joint zones, plane propagation and connectivity}{8}{subsection.6.4}%
+\contentsline {subsection}{\numberline {6.5}Region fields}{8}{subsection.6.5}%
+\contentsline {paragraph}{Stem routing and anchor bosses.}{8}{section*.11}%
+\contentsline {subsection}{\numberline {6.6}Optional joint relief (action-figure style)}{8}{subsection.6.6}%
+\contentsline {section}{\numberline {7}Exact geometry}{9}{section.7}%
+\contentsline {subsection}{\numberline {7.1}Part cutting}{9}{subsection.7.1}%
+\contentsline {subsection}{\numberline {7.2}Joint hardware}{9}{subsection.7.2}%
+\contentsline {paragraph}{Ball peg (neck, shoulders, wrists, hips, waist).}{9}{section*.12}%
+\contentsline {paragraph}{Hinge pin (elbows, knees).}{9}{section*.13}%
+\contentsline {paragraph}{Twist peg.}{9}{section*.14}%
+\contentsline {subsection}{\numberline {7.3}Stray shells}{9}{subsection.7.3}%
+\contentsline {subsection}{\numberline {7.4}Export}{10}{subsection.7.4}%
+\contentsline {section}{\numberline {8}Verification}{10}{section.8}%
+\contentsline {section}{\numberline {9}Results}{11}{section.9}%
+\contentsline {subsection}{\numberline {9.1}Armoured champion (12 joints)}{11}{subsection.9.1}%
+\contentsline {subsection}{\numberline {9.2}Effect of joint relief}{11}{subsection.9.2}%
+\contentsline {subsection}{\numberline {9.3}Winged mecha}{11}{subsection.9.3}%
+\contentsline {subsection}{\numberline {9.4}Lessons from development}{13}{subsection.9.4}%
+\contentsline {section}{\numberline {10}User interface}{14}{section.10}%
+\contentsline {section}{\numberline {11}Limitations and future work}{15}{section.11}%
+\contentsline {section}{\numberline {A}Parameters}{15}{appendix.A}%
+\contentsline {section}{\numberline {B}Usage}{15}{appendix.B}%

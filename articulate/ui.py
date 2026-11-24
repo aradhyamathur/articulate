@@ -163,6 +163,13 @@ class App:
             self.p_knob = g.add_slider("Knob factor", min=1.0, max=2.0, step=0.05, initial_value=c.knob_factor)
             self.p_snap = g.add_slider("Snap ratio", min=0.7, max=0.98, step=0.01, initial_value=c.snap_ratio)
             self.p_vox = g.add_slider("Voxels (long axis)", min=120, max=400, step=10, initial_value=c.voxels_long_axis)
+            with g.add_folder("Joint relief (G.I. Joe style)"):
+                self.p_relief = g.add_checkbox("Enable relief", initial_value=c.relief,
+                                               hint="V-notch / chamfer at joint seams + thin skin near joints")
+                self.p_relief_ang = g.add_slider("Notch half-angle (°)", min=5.0, max=35.0, step=1.0,
+                                                 initial_value=c.relief_angle_deg)
+                self.p_relief_thin = g.add_slider("Skin thinning (mm)", min=0.0, max=1.0, step=0.05,
+                                                  initial_value=c.relief_thin)
             bb = g.add_button("Build articulated parts", icon=viser.Icon.PLAYER_PLAY)
             bb.on_click(lambda _: self._bg(self.build))
             self.open_path = g.add_text("Open result dir", initial_value="")
@@ -380,6 +387,9 @@ class App:
         c.gap, c.hw_clearance, c.min_wall = self.p_gap.value, self.p_clear.value, self.p_wall.value
         c.knob_factor, c.snap_ratio = self.p_knob.value, self.p_snap.value
         c.voxels_long_axis = int(self.p_vox.value)
+        c.relief = bool(self.p_relief.value)
+        c.relief_angle_deg = float(self.p_relief_ang.value)
+        c.relief_thin = float(self.p_relief_thin.value)
         c.target_height = self.height.value or None
         out = self.out_path.value.strip()
         path = self.mesh_path
@@ -796,10 +806,17 @@ class App:
             lines += [f"- **fidelity** {'ok' if f['ok'] else 'FAILED'}: lost {f['lost_volume']:.1f} mm³ "
                       f"({100*f['lost_volume']/f['original_volume']:.2f}%: gaps {lb['gap']:.1f}, hardware {lb['hardware']:.1f}, "
                       f"**lost features {lb['lost_feature']:.3f}**), uncovered surface {100*f['uncovered_surface_fraction']:.3f}%"]
-        lines += ["", "| joint | type | ROM (°) | wall |", "|---|---|---|---|"]
+        sc = r.get("self_collision")
+        if sc:
+            pairs = [p for p in sc["pairs"] if p["pose_fraction"] >= 0.05]
+            lines += [f"- **self-collision** ({sc['n_poses']} random combined poses): " +
+                      (", ".join(f"{p['a']}~{p['b']} {100*p['pose_fraction']:.0f}%" for p in pairs[:8]) or "none ≥5%")]
+        lines += ["", "| joint | type | ROM (°) | blocked by | wall |", "|---|---|---|---|---|"]
         for jn, jr in r["joints"].items():
             rom = " ".join(f"{k}[{v['min_deg']:.0f},{v['max_deg']:.0f}]" for k, v in jr["rom"].items() if isinstance(v, dict))
-            lines.append(f"| {jn} | {self.joints[jn]['kind']} | {rom} | {jr['hardware']['wall']:.2f} |")
+            bl = sorted({b["part"] for v in jr["rom"].values() if isinstance(v, dict)
+                         for b in (v.get("blocked_by_min"), v.get("blocked_by_max")) if b})
+            lines.append(f"| {jn} | {self.joints[jn]['kind']} | {rom} | {', '.join(bl) or '—'} | {jr['hardware']['wall']:.2f} |")
         self.report_md.content = "\n".join(lines)
 
 

@@ -9,6 +9,7 @@ prints and still looks like the original.
 conda activate artic
 python run_articulate.py data/sunblade.stl out/sunblade                # auto, 12 joints
 python run_articulate.py model.stl out/x --preset 6 --height 150        # 6 joints, print at 150 mm
+python run_articulate.py model.stl out/x --relief                       # G.I. Joe-style joint relief
 python -m articulate.ui --mesh model.stl                                # browser UI on :8080
 ```
 
@@ -43,6 +44,26 @@ python -m articulate.ui --mesh model.stl                                # browse
 * joints too thin for any hardware are skipped and the scale that would
   allow them is reported.
 
+### Joint relief (`--relief`, off by default)
+
+Action-figure style (G.I. Joe): material right at each joint seam is cut back
+so limbs bend further and parts slide under each other.
+
+* **notch / chamfer** — hinge: V-notch about the hinge axis,
+  `|h| < tan(a)·(rho - R_k)` (front and back of knees/elbows); ball: conical
+  chamfer around the knob seam, `|h| < tan(a)·(|d| - R_k)`. Half-angle `a`
+  = `--relief-angle` (default 15°).
+* **skin thinning** — the outer skin near the joint is thinned by
+  `--relief-thin` (default 0.3 mm), tapering to zero at the zone edge, and
+  only where the local material is at least `thin + min_wall` deep (thin
+  armour plates are never cut through).
+* Only the joint's own parent and child are touched (weapons/capes inside the
+  zone are not), hardware is untouched, and the fidelity check books the
+  removal as `relief`, not as lost features.
+
+On the champion: total range of motion 2830° → 3040° (left knee +50°, neck
+tilt +40°, left elbow +30°, right hip tilt +30°) with every check still passing.
+
 ### Presets
 
 `4` shoulders + hips · `5` + neck · `6` + waist · `10` + elbows, knees ·
@@ -57,7 +78,11 @@ python -m articulate.ui --mesh model.stl                                # browse
 * hardware integrity: ball inside parent and free in the child cavity, pin
   supported by parent forks and child tongue
 * minimum walls, snap ratio, fork/tongue widths
-* range of motion per DOF (voxel sweep of the child subtree against everything else)
+* range of motion per DOF (voxel sweep of the child subtree against everything
+  else), with the **blocking part** and contact location for each limit
+* **self-collision in combined poses**: random poses with all joints moving
+  inside their measured ranges; per part pair the fraction of poses in which
+  they interpenetrate (non-adjacent pairs, e.g. hand~thigh, are headlined)
 * disassembly: each child can be pulled off along its insertion axis
 * **fidelity vs. the original mesh**: exact volume accounting (lost = gaps,
   hardware, *lost features*), uncovered original surface (clustered + located),
@@ -74,7 +99,23 @@ python -m articulate.ui --mesh model.stl                                # browse
 * **Build** — gap, clearance, min wall, knob factor, snap ratio, voxel
   resolution → build; open previous results.
 * **Assembly** — part toggles, explode, per-joint sliders limited to the
-  measured range of motion, joint markers, report summary.
+  measured range of motion, joint markers, report summary (ROM + blocking part
+  per joint, self-collision pairs). In the exploded view the hinge pins slide
+  out along their axes with arrows to their holes (labelled with the pin
+  diameter) and arrows show where each child snaps onto its ball peg.
+* **Build** also has the joint-relief options (enable, notch angle, thinning).
+* Long tasks show an animated progress bar and loading toasts; loading a new
+  mesh clears the previous assembly.
+
+## Outputs
+
+`parts/*.stl` (body parts + `pin_<joint>.stl` hinge pins — print them or use
+metal rod / filament of the same diameter; ball pegs are part of the parent
+body part), `assembly.glb`, `rig.json`, `figure.urdf`, `report.json`,
+`preview.png`, `joints.json` (editable landmarks), `log.txt`.
+
+Methodology write-up: [`docs/methodology.pdf`](docs/methodology.pdf)
+(source `docs/methodology.tex`).
 
 ## Notes
 
@@ -82,5 +123,7 @@ python -m articulate.ui --mesh model.stl                                # browse
   a minimum wall, so use `--height` (e.g. 120–180 mm) for slim figures.
 * Default clearances (gap 0.25 mm, hardware 0.15 mm) suit resin / fine FDM;
   raise them for coarse FDM.
+* Memory: peak ≈ 6 GB for a 100k-triangle model at 260 voxels; the lost-material
+  classification is voxel based (decomposing the exact gap network blew past 18 GB).
 * Environment: conda env `artic` (python 3.11, trimesh, manifold3d, pymeshlab,
   scikit-image, rtmlib + onnxruntime, pyrender/EGL, viser).

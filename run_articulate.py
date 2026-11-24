@@ -15,6 +15,10 @@ def main():
                     help="4: shoulders+hips, 5: +neck, 6: +waist, 10: +elbows/knees, 12: +wrists, 14: +ankles")
     ap.add_argument("--joints", default=None, help="comma separated joint list (overrides preset)")
     ap.add_argument("--gap", type=float, default=None)
+    ap.add_argument("--relief", action="store_true",
+                    help="G.I. Joe-style joint relief: V-notch/chamfer at joint seams + slight thinning")
+    ap.add_argument("--relief-angle", type=float, default=None, help="notch half-angle in degrees (default 15)")
+    ap.add_argument("--relief-thin", type=float, default=None, help="skin thinning near joints in mm (default 0.3)")
     ap.add_argument("--voxels", type=int, default=None)
     a = ap.parse_args()
     cfg = Config()
@@ -24,6 +28,9 @@ def main():
         cfg.joints = list(PRESETS[a.preset])
     if a.joints: cfg.joints = a.joints.split(",")
     if a.gap: cfg.gap = a.gap
+    if a.relief: cfg.relief = True
+    if a.relief_angle is not None: cfg.relief_angle_deg = a.relief_angle
+    if a.relief_thin is not None: cfg.relief_thin = a.relief_thin
     if a.voxels: cfg.voxels_long_axis = a.voxels
     rep = Job(a.mesh, a.out, cfg).run(force_detect=a.redetect)
     print(json.dumps(rep["summary"], indent=1))

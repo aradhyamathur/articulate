@@ -118,21 +118,99 @@ def rom_sweep(vs, specs, js, cfg):
         axes = {"tilt_a": e1, "tilt_b": e2, "twist": js.n}
     base = vs.hits(P, static).sum()
     tol = max(cfg.rom_tol_frac * len(P), 3)
+    eroded = {n: vs.static([n]) for n in others}
     res = {}
     for k, ax in axes.items():
-        lim = []
+        lim, blockers = [], []
         for sgn in (1, -1):
-            ok_deg = 0.0
+            ok_deg, blocker = 0.0, None
             for deg in np.arange(cfg.rom_step_deg, cfg.rom_max_deg + 1e-6, cfg.rom_step_deg):
                 R = rotmat(ax, sgn * deg)
                 Q = (P - js.c) @ R.T + js.c
                 if vs.hits(Q, static).sum() - base > tol:
+                    # self-collision: which part stops the motion, and where
+                    counts = {n: int(vs.hits(Q, m).sum()) for n, m in eroded.items()}
+                    bn = max(counts, key=counts.get)
+                    hitp = Q[vs.hits(Q, eroded[bn])]
+                    blocker = dict(part=bn, at_deg=float(sgn * deg),
+                                   where=hitp.mean(0).tolist() if len(hitp) else None)
                     break
                 ok_deg = deg
             lim.append(ok_deg * sgn)
-        res[k] = dict(axis=ax.tolist(), min_deg=float(lim[1]), max_deg=float(lim[0]))
+            blockers.append(blocker)
+        res[k] = dict(axis=ax.tolist(), min_deg=float(lim[1]), max_deg=float(lim[0]),
+                      blocked_by_max=blockers[0], blocked_by_min=blockers[1])
     res["rest_contact_voxels"] = int(base)
     return res
+
+
+def _fk(specs, rom, angles):
+    """Rest-world -> posed-world (R, t) per part for a set of joint angles."""
+    by_child = {js.child: js for js in specs}
+    cache = {}
+
+    def T(part):
+        if part in cache:
+            return cache[part]
+        if part not in by_child:
+            cache[part] = (np.eye(3), np.zeros(3))
+            return cache[part]
+        js = by_child[part]
+        Rp, tp = T(js.parent)
+        Rl = np.eye(3)
+        for dof, ang in angles.get(js.name, {}).items():
+            Rl = rotmat(np.array(rom[js.name][dof]["axis"]), ang) @ Rl
+        R = Rp @ Rl
+        t = Rp @ (js.c - Rl @ js.c) + tp
+        cache[part] = (R, t)
+        return cache[part]
+
+    return T
+
+
+def pose_collisions(vs, specs, rom, cfg, log=print, n_poses=None, seed=0):
+    """Self-collision check with ALL joints moving together: random poses
+    drawn inside each DOF's measured range; for every pair of parts count
+    poses where they interpenetrate (beyond one voxel of tolerance)."""
+    n_poses = n_poses or cfg.pose_samples
+    rng = np.random.default_rng(seed)
+    names = [n for n in vs.occ if not n.startswith("pin_")]
+    pts = {}
+    for n in names:
+        P, _ = vs.points([n], max_pts=4000)
+        pts[n] = P
+    occ_e = {n: vs.static([n]) for n in names}
+    adj = {frozenset((js.parent, js.child)) for js in specs}
+    stats = {}
+    worst = {}
+    for k in range(n_poses):
+        angles = {}
+        for js in specs:
+            r = rom.get(js.name, {})
+            angles[js.name] = {d: float(rng.uniform(v["min_deg"], v["max_deg"]))
+                               for d, v in r.items() if isinstance(v, dict) and "min_deg" in v}
+        T = _fk(specs, rom, angles)
+        posed = {n: T(n) for n in names}
+        for i, a in enumerate(names):
+            Ra, ta = posed[a]
+            for b in names[i + 1:]:
+                Rb, tb = posed[b]
+                Q = (pts[b] @ Rb.T + tb - ta) @ Ra  # b's points in a's rest frame
+                h = int(vs.hits(Q, occ_e[a]).sum())
+                if h > max(3, 0.003 * len(Q)):
+                    key = f"{a}|{b}"
+                    stats[key] = stats.get(key, 0) + 1
+                    if h > worst.get(key, (0,))[0]:
+                        worst[key] = (h, angles)
+    out = []
+    for key, cnt in sorted(stats.items(), key=lambda kv: -kv[1]):
+        a, b = key.split("|")
+        out.append(dict(a=a, b=b, adjacent=frozenset((a, b)) in adj, pose_fraction=cnt / n_poses,
+                        worst_voxels=worst[key][0],
+                        worst_pose={j: {d: round(v, 1) for d, v in dd.items()} for j, dd in worst[key][1].items() if dd}))
+    log(f"  self-collision over {n_poses} random combined poses: " +
+        (", ".join(f"{o['a']}~{o['b']} {100*o['pose_fraction']:.0f}%" for o in out[:6]) or "none"))
+    return dict(n_poses=n_poses, pairs=out)
 
 
 def disassembly(vs, specs, js, cfg):
@@ -230,6 +308,16 @@ def hardware_integrity(parts, extras, specs):
     return out
 
 
+def _mem():
+    try:
+        for line in open("/proc/self/status"):
+            if line.startswith("VmHWM"):
+                return f"peak {int(line.split()[1]) / 1e6:.1f} GB"
+    except OSError:
+        pass
+    return ""
+
+
 def validate(parts, extras, specs, seg, cfg, log=print):
     rep = {}
     allp = dict(parts)
@@ -253,6 +341,8 @@ def validate(parts, extras, specs, seg, cfg, log=print):
     for jn, r in rep["hardware_integrity"].items():
         if not r["ok"]:
             log(f"  HARDWARE PROBLEM {jn}: {r['problems']}")
+    log(f"  [mem] before self-collision: {_mem()}")
+    rep["self_collision"] = pose_collisions(vs, specs, {k: v["rom"] for k, v in rep["joints"].items()}, cfg, log=log)
     bad_parts = [n for n, p in rep["parts"].items() if not p["ok"]]
     rep["summary"] = dict(
         n_parts=len(parts), n_pins=len(extras),
@@ -263,6 +353,11 @@ def validate(parts, extras, specs, seg, cfg, log=print):
         blocked_disassembly=[j for j, r in rep["joints"].items() if not r["disassembly"]["ok"]],
         stray_shells={n: p["shells"] for n, p in rep["parts"].items() if p["shells"] > 1},
         broken_joints=[j for j, r in rep["hardware_integrity"].items() if not r["ok"]],
+        # non-adjacent parts hitting each other in combined poses (e.g. hand vs thigh);
+        # adjacent pairs are limited by the joint ROM and listed in the full report
+        self_collision_pairs=[f"{o['a']}~{o['b']} ({100*o['pose_fraction']:.0f}%)"
+                              for o in rep["self_collision"]["pairs"]
+                              if not o["adjacent"] and o["pose_fraction"] >= 0.05],
     )
     rep["pass"] = (not bad_parts and not rep["summary"]["blocked_disassembly"]
                    and not rep["summary"]["broken_joints"]
@@ -282,6 +377,7 @@ def fidelity(solid, solid_tm, parts, extras, specs, vs, cfg, log=print, n_sample
       reported with their location and nearest joint.
     """
     allp = list(parts.values()) + list(extras.values())
+    log(f"  [mem] fidelity start: {_mem()}")
     assembly = m3.Manifold.batch_boolean(allp, m3.OpType.Add)
     v0 = solid.volume()
     lost = solid - assembly
@@ -306,27 +402,45 @@ def fidelity(solid, solid_tm, parts, extras, specs, vs, cfg, log=print, n_sample
                 return js.name
         return None
 
-    classes = dict(gap=0.0, hardware=0.0, lost_feature=0.0)
+    log(f"  [mem] after booleans: {_mem()}")
+    # gap: clearance between parts; hardware: joint clearance + internal sockets/holes;
+    # relief: intentional G.I. Joe notches; lost_feature: anything else (a defect)
+    classes = dict(gap=0.0, hardware=0.0, lost_feature=0.0, relief=0.0)
     features = []
-    for comp in lost.decompose():
-        v = comp.volume()
-        if v <= 0:
-            continue
-        a = comp.surface_area()
-        thick = 2 * v / max(a, 1e-12)
-        bb = np.array(comp.bounding_box()).reshape(2, 3)
-        cen = bb.mean(0)
-        hw = near_hw(cen, extra=cfg.gap)
-        if thick < 1.6 * cfg.gap:
-            classes["gap"] += v
-        elif hw is not None:
-            classes["hardware"] += v
-        else:
-            classes["lost_feature"] += v
-            features.append(dict(volume=v, thickness=thick, center=cen.tolist(),
-                                 extent=(bb[1] - bb[0]).tolist()))
+    # classify lost material on the voxel grid (decomposing the exact lost
+    # solid - a thin network of clearance gaps - is extremely memory hungry)
+    occ_parts = np.zeros(vs.grid.shape, bool)
+    for m in vs.occ.values():
+        occ_parts |= m
+    lost_vox = vs_occ_orig(vs, solid_tm) & ~occ_parts
+    core = ndi.binary_erosion(lost_vox, iterations=1)  # removes gap slabs (~1 voxel thick)
+    vvox = vs.grid.pitch ** 3
+    total_vox = max(int(lost_vox.sum()), 1)
+    cc, k = ndi.label(core)
+    if k:
+        sizes = np.bincount(cc.ravel())[1:]
+        coms = ndi.center_of_mass(core, cc, np.arange(1, k + 1))
+        for idx, (sz, com) in enumerate(zip(sizes, coms), start=1):
+            cen = vs.grid.lo + (np.array(com) + 0.5) * vs.grid.pitch
+            # each core voxel stands for ~ (1 + 6/3) voxels of lost material once dilated
+            v = float(sz) * vvox * 3.0
+            in_zone = any(np.linalg.norm(cen - js.c) < js.zone_r for js in specs)
+            if near_hw(cen, extra=cfg.gap) is not None:
+                classes["hardware"] += v
+            elif cfg.relief and in_zone:
+                classes["relief"] += v
+            elif in_zone:  # clearance where joint surfaces meet (band corners, cup rims)
+                classes["hardware"] += v
+            elif sz * vvox < 0.05:  # sub-0.05 mm^3 specks
+                classes["gap"] += v
+            else:
+                ext = np.ptp(np.argwhere(cc == idx), 0) * vs.grid.pitch
+                classes["lost_feature"] += v
+                features.append(dict(volume=v, center=cen.tolist(), extent=ext.tolist()))
+    # everything not in a thick core is clearance gap; scale to the exact lost volume
+    classes["gap"] = max(lost.volume() - classes["hardware"] - classes["relief"] - classes["lost_feature"], 0.0)
     features.sort(key=lambda f: -f["volume"])
-
+    log(f"  [mem] after lost classification: {_mem()}")
     # surface coverage via the voxelised parts
     occ = np.zeros(vs.grid.shape, bool)
     for m in vs.occ.values():
@@ -337,7 +451,19 @@ def fidelity(solid, solid_tm, parts, extras, specs, vs, cfg, log=print, n_sample
     d = dist[idx[:, 0], idx[:, 1], idx[:, 2]]
     tol = cfg.gap + 1.5 * vs.grid.pitch
     miss = d > tol
-    hw_mask = np.array([near_hw(p, extra=2 * vs.grid.pitch, surface=True) is not None for p in P[miss]], bool) if miss.any() else np.zeros(0, bool)
+    def relief_zone(p):
+        if not cfg.relief:
+            return False
+        return any(np.linalg.norm(p - js.c) < 0.75 * js.zone_r for js in specs if js.kind != "peg")
+
+    if miss.any():
+        hw_mask = np.array([near_hw(p, extra=2 * vs.grid.pitch, surface=True) is not None for p in P[miss]], bool)
+        rl_mask = np.array([relief_zone(p) for p in P[miss]], bool) & ~hw_mask
+        relief_frac = float(rl_mask.sum() / n_samples)
+        hw_mask = hw_mask | rl_mask
+    else:
+        hw_mask = np.zeros(0, bool)
+        relief_frac = 0.0
     miss_idx = np.flatnonzero(miss)[~hw_mask] if miss.any() else np.zeros(0, int)
     clusters = []
     if len(miss_idx):
@@ -356,6 +482,7 @@ def fidelity(solid, solid_tm, parts, extras, specs, vs, cfg, log=print, n_sample
                                  approx_area=float(len(pts) / n_samples * solid_tm.area)))
         clusters.sort(key=lambda c: -c["samples"])
     area_lost = float(len(miss_idx) / n_samples * solid_tm.area)
+    log(f"  [mem] after coverage: {_mem()}")
     # visible additions: assembly surface points lying outside the original solid
     dist_out = ndi.distance_transform_edt(~vs_occ_orig(vs, solid_tm)) * vs.grid.pitch
     import trimesh as _tm
@@ -386,13 +513,14 @@ def fidelity(solid, solid_tm, parts, extras, specs, vs, cfg, log=print, n_sample
         uncovered_surface_fraction=float(len(miss_idx) / n_samples),
         uncovered_area=area_lost, uncovered_clusters=clusters[:50],
         hardware_surface_openings=int(hw_mask.sum()),
+        relief_surface_fraction=relief_frac,
         visible_added_fraction=float(added_vis.mean()), visible_added_clusters=added_clusters[:30],
     )
     lf_frac = classes["lost_feature"] / v0
     res["ok"] = bool(lf_frac < 1e-3 and res["uncovered_surface_fraction"] < 1.5e-3
                      and res["visible_added_fraction"] < 1e-3)
     log(f"  fidelity: lost {res['lost_volume']:.2f} ({100*res['lost_volume']/v0:.2f}%) = gaps {classes['gap']:.2f} + "
-        f"hardware {classes['hardware']:.2f} + LOST FEATURES {classes['lost_feature']:.3f} in {len(features)} pieces; "
+        f"hardware {classes['hardware']:.2f} + relief {classes['relief']:.2f} + LOST FEATURES {classes['lost_feature']:.3f} in {len(features)} pieces; "
         f"added {res['added_volume']:.3f} (visible {100*res['visible_added_fraction']:.3f}% of surface); uncovered surface {100*res['uncovered_surface_fraction']:.3f}% "
         f"in {len(clusters)} clusters -> ok={res['ok']}")
     return res

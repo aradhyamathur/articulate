@@ -473,10 +473,66 @@ class Segmentation:
             fu = np.minimum(fc, fp)
             fields[js.child][sl] = wgt * np.maximum(fu, ph) + (1 - wgt) * fc
             fields[js.parent][sl] = wgt * np.maximum(fu, -ph) + (1 - wgt) * fp
+        if self.cfg.relief:
+            self._apply_relief(specs, fields, ext)
         self.fields = fields
         if fix_islands:
             self._fix_field_islands(specs)
         return self.fields
+
+    def relief_field(self, js, X):
+        """Positive inside the relief region of a joint (material removed from
+        both parent and child), approx. signed distance.
+        hinge: V-notch about the hinge axis  |h| < tan(a) (rho - R)
+        ball : conical chamfer around the knob |h| < tan(a) (|d| - R)"""
+        a = np.radians(self.cfg.relief_angle_deg)
+        d = X - js.c
+        h = d @ js.n
+        if js.kind == "hinge":
+            s_ = d @ js.a
+            rho = np.linalg.norm(d - s_[:, None] * js.a, axis=1)
+        else:
+            rho = np.linalg.norm(d, axis=1)
+        R = js.Rk + self.cfg.gap
+        return (np.tan(a) * (rho - R) - np.abs(h)) * np.cos(a)
+
+    def _apply_relief(self, specs, fields, ext):
+        """G.I. Joe-style relief: only the joint's parent and child are cut;
+        third parts (weapons, capes) inside the zone are untouched."""
+        names = self.part_names
+        p = self.grid.pitch
+        thin = self.cfg.relief_thin
+        for js in specs:
+            if js.kind == "peg":
+                continue
+            P, C = names.index(js.parent) + 1, names.index(js.child) + 1
+            r = js.zone_r
+            lo = np.maximum(self.grid.to_index(js.c - r) - 1, 0)
+            hi = np.minimum(self.grid.to_index(js.c + r) + 2, self.grid.shape)
+            sl = tuple(slice(a, b) for a, b in zip(lo, hi))
+            ii = np.indices(ext[sl].shape).reshape(3, -1).T + lo
+            X = self.grid.centers(ii)
+            shape = ext[sl].shape
+            dist = np.linalg.norm(X - js.c, axis=1).reshape(shape)
+            w = np.clip((r - dist) / (0.3 * r), 0, 1)
+            w = w * w * (3 - 2 * w)
+            mine = (ext[sl] == P) | (ext[sl] == C)
+            q = self.relief_field(js, X).reshape(shape)
+            if thin > 0:
+                # thin the outer skin near the joint - but only where the local
+                # material is thick enough to keep min_wall afterwards (thin armour
+                # plates must not be cut through, that would sever them)
+                k = max(int(np.ceil((thin + self.cfg.min_wall) / p)), 1)
+                local_thick = ndi.maximum_filter(self.edt[sl], size=2 * k + 1)
+                ok_thin = local_thick >= thin + self.cfg.min_wall
+                skin = (thin * w - self.edt[sl])
+                q = np.maximum(q, np.where(self.occ[sl] & ok_thin, skin, -1e3))
+            # taper: fully active inside, pushed far negative (no effect) at the edge
+            q = q - (1 - w) * 10.0
+            q = np.where(mine, q, -1e3)
+            for nm in (js.parent, js.child):
+                fields[nm][sl] = np.maximum(fields[nm][sl], q)
+            self.log(f"  relief {js.name}: notch {self.cfg.relief_angle_deg:.0f} deg, thin {thin:.2f}")
 
     def _fix_field_islands(self, specs, max_iter=3):
         """After the analytic joint fields are blended in, a part's region can

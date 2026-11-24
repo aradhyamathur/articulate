@@ -56,9 +56,10 @@ def write_urdf(job, path):
         po, co = origin[js.parent], origin[js.child]
         rel = (co - po) / 1000.0
         rr = rep[js.name]["rom"]
-        if js.kind == "hinge":
-            ax = js.a
-            lo, hi = np.radians(rr["flex"]["min_deg"]), np.radians(rr["flex"]["max_deg"])
+        if js.kind in ("hinge", "peg"):
+            dof = "flex" if js.kind == "hinge" else "twist"
+            ax = js.a if js.kind == "hinge" else js.n
+            lo, hi = np.radians(rr[dof]["min_deg"]), np.radians(rr[dof]["max_deg"])
             lines.append(f'  <joint name="{js.name}" type="revolute"><parent link="{js.parent}"/><child link="{js.child}"/>'
                          f'<origin xyz="{rel[0]:.5f} {rel[1]:.5f} {rel[2]:.5f}"/><axis xyz="{ax[0]:.5f} {ax[1]:.5f} {ax[2]:.5f}"/>'
                          f'<limit lower="{lo:.4f}" upper="{hi:.4f}" effort="1" velocity="1"/></joint>')
