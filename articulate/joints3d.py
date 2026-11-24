@@ -1,0 +1,277 @@
+"""Lift multi-view 2D keypoints to 3D joints.
+
+1. Left/right synchronisation: a 2D detector may mirror L/R in some views
+   (back views, ambiguous armour).  For each pair of views we measure whether
+   the symmetric keypoints are more consistent with "same" or "swapped"
+   labelling and solve for a per-view flip by spectral sign synchronisation.
+2. Robust per-keypoint triangulation (RANSAC over view pairs + weighted LS).
+3. Geometric refinement against the mesh: limb joints are moved to the centre
+   of the limb cross-section, everything is forced inside the solid.
+"""
+from __future__ import annotations
+
+import itertools
+
+import numpy as np
+import trimesh
+
+from .skeleton import FLIP, HALPE, KP, SYMMETRIC
+
+
+def _tri(origins, dirs, w):
+    """Least-squares point closest to weighted lines."""
+    A = np.zeros((3, 3))
+    b = np.zeros(3)
+    for o, d, wi in zip(origins, dirs, w):
+        P = np.eye(3) - np.outer(d, d)
+        A += wi * P
+        b += wi * P @ o
+    return np.linalg.lstsq(A, b, rcond=None)[0]
+
+
+def _line_dist(X, o, d):
+    v = X - o
+    return float(np.linalg.norm(v - (v @ d) * d))
+
+
+def _rays(det, kp_idx, flipped):
+    kp = det["kp"][FLIP] if flipped else det["kp"]
+    sc = det["score"][FLIP] if flipped else det["score"]
+    o, d = det["view"].ray(kp[kp_idx])
+    return o, d, sc[kp_idx]
+
+
+def synchronise_flips(dets, min_score=0.3, log=None):
+    n = len(dets)
+    C = np.zeros((n, n))
+    fwd = np.array([d["view"].forward for d in dets])
+    for i, j in itertools.combinations(range(n), 2):
+        s = np.linalg.norm(np.cross(fwd[i], fwd[j]))
+        if s < 0.3:
+            continue
+        err = []
+        for flip in (False, True):
+            e, wsum = 0.0, 0.0
+            oi, di, si = _rays(dets[i], SYMMETRIC, False)
+            oj, dj, sj = _rays(dets[j], SYMMETRIC, flip)
+            for k in range(len(SYMMETRIC)):
+                w = min(si[k], sj[k])
+                if w < min_score:
+                    continue
+                X = _tri([oi[k], oj[k]], [di[k], dj[k]], [1, 1])
+                r = _line_dist(X, oi[k], di[k]) + _line_dist(X, oj[k], dj[k])
+                e += w * r
+                wsum += w
+            err.append(e / max(wsum, 1e-9) if wsum > 0 else np.nan)
+        if np.any(np.isnan(err)):
+            continue
+        es, ed = err
+        conf = min(dets[i]["mean"], dets[j]["mean"])
+        C[i, j] = C[j, i] = conf * (ed - es) / (ed + es + 1e-9)
+    w, V = np.linalg.eigh(C)
+    s = np.sign(V[:, -1])
+    s[s == 0] = 1
+    # local greedy polish
+    for _ in range(10):
+        changed = False
+        for i in range(n):
+            if s[i] * (C[i] @ s) < 0:
+                s[i] *= -1
+                changed = True
+        if not changed:
+            break
+    # global sign: trust the detector's labelling in the majority (score-weighted)
+    wts = np.array([d["mean"] for d in dets])
+    if np.sum(wts * (s < 0)) > np.sum(wts * (s > 0)):
+        s = -s
+    flips = s < 0
+    if log:
+        log(f"L/R sync: {flips.sum()}/{n} views flipped")
+    return flips
+
+
+def triangulate(dets, flips, px_thr=14.0, min_score=0.25):
+    """RANSAC triangulation for every Halpe keypoint.
+    Returns X (K,3), info list of dicts (inliers, residual, confidence)."""
+    K = len(HALPE)
+    X = np.full((K, 3), np.nan)
+    info = []
+    for k in range(K):
+        obs = []
+        for det, f in zip(dets, flips):
+            kp = det["kp"][FLIP] if f else det["kp"]
+            sc = det["score"][FLIP] if f else det["score"]
+            if sc[k] < min_score:
+                continue
+            o, d = det["view"].ray(kp[k])
+            thr = px_thr * 2 * det["view"].mag / det["view"].size
+            obs.append((o, d, sc[k], thr))
+        if len(obs) < 2:
+            info.append(dict(inliers=0, n=len(obs), conf=0.0))
+            continue
+        best = None
+        for a, b in itertools.combinations(range(len(obs)), 2):
+            if np.linalg.norm(np.cross(obs[a][1], obs[b][1])) < 0.3:
+                continue
+            P = _tri([obs[a][0], obs[b][0]], [obs[a][1], obs[b][1]], [1, 1])
+            r = np.array([_line_dist(P, o, d) / t for o, d, _, t in obs])
+            inl = r < 1.0
+            score = np.sum(np.array([o[2] for o in obs])[inl])
+            if best is None or score > best[0]:
+                best = (score, inl)
+        if best is None:
+            info.append(dict(inliers=0, n=len(obs), conf=0.0))
+            continue
+        inl = best[1]
+        for _ in range(3):
+            sel = [obs[i] for i in np.flatnonzero(inl)]
+            P = _tri([o[0] for o in sel], [o[1] for o in sel], [o[2] for o in sel])
+            r = np.array([_line_dist(P, o, d) / t for o, d, _, t in obs])
+            inl = r < 1.0
+            if inl.sum() < 2:
+                break
+        X[k] = P
+        sc = np.array([o[2] for o in obs])
+        info.append(dict(inliers=int(inl.sum()), n=len(obs),
+                         conf=float(np.sum(sc[inl]) / max(len(dets), 1)),
+                         rms=float(np.sqrt(np.mean(r[inl] ** 2))) if inl.any() else None))
+    return X, info
+
+
+# --------------------------------------------------------------------------
+# derived landmarks + mesh refinement
+
+def derive_landmarks(X):
+    """Map Halpe keypoints to the articulation landmarks used by the engine."""
+    g = lambda n: X[KP[n]]
+    L = {}
+    for side in ("l", "r"):
+        for n in ("shoulder", "elbow", "wrist", "hip", "knee", "ankle"):
+            L[f"{side}_{n}"] = g(f"{side}_{n}")
+        L[f"{side}_hand"] = L[f"{side}_wrist"] + 0.45 * (L[f"{side}_wrist"] - L[f"{side}_elbow"])
+        toes = np.nanmean([g(f"{side}_big_toe"), g(f"{side}_small_toe")], 0)
+        L[f"{side}_toe"] = toes if np.all(np.isfinite(toes)) else L[f"{side}_ankle"]
+        L[f"{side}_heel"] = g(f"{side}_heel")
+    L["hip"] = (L["l_hip"] + L["r_hip"]) / 2
+    L["chest"] = (L["l_shoulder"] + L["r_shoulder"]) / 2
+    neck = g("neck")
+    L["neck"] = neck if np.all(np.isfinite(neck)) else L["chest"]
+    head = g("head")
+    face = np.nanmean([g("nose"), g("l_ear"), g("r_ear"), g("l_eye"), g("r_eye")], 0)
+    L["head"] = head if np.all(np.isfinite(head)) else face
+    L["face"] = face
+    # torso (waist) joint: lower third of the spine, above the belt line
+    L["waist"] = L["hip"] + 0.38 * (L["chest"] - L["hip"])
+    # neck joint sits between shoulder line and head centre, slightly below the detected neck
+    L["neck"] = L["chest"] + 0.55 * (L["neck"] - L["chest"]) + 0.0
+    return L
+
+
+def body_frame(L):
+    """Character frame: up (pelvis->chest), left (r->l shoulders/hips), forward."""
+    up = L["chest"] - L["hip"]
+    up /= np.linalg.norm(up)
+    lat = (L["l_shoulder"] - L["r_shoulder"]) + (L["l_hip"] - L["r_hip"])
+    lat -= up * (lat @ up)
+    lat /= np.linalg.norm(lat)
+    fwd = np.cross(lat, up)  # left x up = forward
+    return dict(up=up, left=lat, forward=fwd)
+
+
+def bone_axis(L, joint, frame):
+    """Axis along which the joint's cut plane normal points (parent -> child)."""
+    side = joint[:2] if joint[:2] in ("l_", "r_") else ""
+    j = joint[2:] if side else joint
+
+    def u(a, b):
+        v = L[b] - L[a]
+        return v / (np.linalg.norm(v) + 1e-12)
+
+    if j == "shoulder":
+        # cut normal: blend of torso lateral direction and upper-arm direction
+        lat = frame["left"] if side == "l_" else -frame["left"]
+        v = 0.6 * lat + 0.4 * u(side + "shoulder", side + "elbow")
+        return v / np.linalg.norm(v)
+    if j == "elbow":
+        a, b = u(side + "shoulder", side + "elbow"), u(side + "elbow", side + "wrist")
+        v = a + b
+        return v / np.linalg.norm(v)
+    if j == "wrist":
+        a, b = u(side + "elbow", side + "wrist"), u(side + "wrist", side + "hand")
+        v = a + b
+        return v / np.linalg.norm(v)
+    if j == "hip":
+        # oblique cut: down along thigh, outward to free the leg from the pelvis
+        lat = frame["left"] if side == "l_" else -frame["left"]
+        v = 0.75 * u(side + "hip", side + "knee") + 0.25 * lat
+        return v / np.linalg.norm(v)
+    if j == "knee":
+        a, b = u(side + "hip", side + "knee"), u(side + "knee", side + "ankle")
+        v = a + b
+        return v / np.linalg.norm(v)
+    if j == "ankle":
+        return u(side + "knee", side + "ankle")
+    if j == "waist":
+        return frame["up"]
+    if j == "neck":
+        v = u("neck", "head") + frame["up"]
+        return v / np.linalg.norm(v)
+    raise KeyError(joint)
+
+
+def section_centre(mesh, point, normal, max_r):
+    """Centroid of the cross-section polygon (plane through point) that
+    contains the point's projection; None if not found."""
+    sec = mesh.section(plane_origin=point, plane_normal=normal)
+    if sec is None:
+        return None
+    try:
+        planar, T = sec.to_2D()
+    except Exception:
+        return None
+    p2 = (np.linalg.inv(T) @ np.r_[point, 1])[:2]
+    from shapely.geometry import Point
+
+    best = None
+    for poly in planar.polygons_full:
+        if poly.area <= 0:
+            continue
+        d = poly.distance(Point(p2))
+        if d < max_r and (best is None or d < best[0]):
+            best = (d, poly)
+    if best is None:
+        return None
+    poly = best[1]
+    c = np.array(poly.centroid.coords[0])
+    if not poly.contains(Point(c)):
+        # concave section: use pole of inaccessibility
+        from shapely.ops import polylabel
+
+        c = np.array(polylabel(poly, tolerance=max_r * 0.01).coords[0])
+    c3 = (T @ np.r_[c, 0, 1])[:3]
+    radius = np.sqrt(poly.area / np.pi)
+    return c3, radius, poly.area
+
+
+def refine_landmarks(mesh, L, frame, joints, log=None):
+    """Snap limb joints to their cross-section centres."""
+    scale = np.linalg.norm(L["chest"] - L["hip"])
+    out = dict(L)
+    radii = {}
+    for j in joints:
+        jj = j[2:] if j[:2] in ("l_", "r_") else j
+        n = bone_axis(L, j, frame)
+        p = L[j]
+        if jj in ("elbow", "knee", "wrist", "ankle"):
+            res = section_centre(mesh, p, n, max_r=scale * 0.25)
+            if res is not None:
+                c, r, _ = res
+                shift = np.linalg.norm(c - p)
+                if shift < scale * 0.3:
+                    out[j] = c
+                    radii[j] = r
+                    if log:
+                        log(f"  refine {j}: moved {shift:.2f}, section r={r:.2f}")
+        if not mesh.contains([out[j]])[0] and log:
+            log(f"  WARNING {j} landmark outside mesh")
+    return out, radii
