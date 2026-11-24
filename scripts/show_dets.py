@@ -8,7 +8,7 @@ j = Job(sys.argv[1], sys.argv[2]); j.load()
 mesh = j.proxy; c = mesh.bounds.mean(0); r = np.linalg.norm(mesh.extents)/2
 R = Renderer(mesh, 512)
 views = sphere_views(c, r, [0,0,1], n_az=12, elevations=(-15, 10, 35))
-dets = detect_multiview(R, views, mesh.vertices[::10], PoseDetector(), keep_images=True)
+dets = detect_multiview(R, views, mesh.vertices[::10], PoseDetector(mode="performance"), keep_images=True)
 L = {k: np.array(v) for k, v in json.load(open(sys.argv[2] + '/joints.json'))['landmarks'].items()}
 tiles = []
 for d in dets[::2][:18]:
