@@ -86,6 +86,8 @@ class App:
     def _build_gui(self):
         g = self.server.gui
         self.status = g.add_markdown("**Ready.**")
+        self.progress = g.add_progress_bar(100.0, animated=True, visible=False)
+        self._notes = []
         tabs = g.add_tab_group()
 
         # ---------------- Mesh tab
@@ -191,15 +193,24 @@ class App:
             self._status("busy — wait for the current task")
             return
 
+        label = {"load_mesh": "Loading mesh", "do_decimate": "Decimating", "revert_mesh": "Reverting mesh",
+                 "save_mesh": "Saving mesh", "detect": "Detecting joints", "build": "Building articulated parts",
+                 "open_result": "Opening result", "start_annotation": "Preparing annotation",
+                 "finish_annotation": "Saving annotation", "save_landmarks": "Saving joints"}.get(fn.__name__, "Working")
+
         def run():
             self.busy = True
+            self._busy_ui(True, label)
+            failed = None
             try:
                 fn(*a)
             except Exception as e:
                 traceback.print_exc()
+                failed = e
                 self._status(f"**Error:** `{e}`")
             finally:
                 self.busy = False
+                self._busy_ui(False, label, failed)
 
         threading.Thread(target=run, daemon=True).start()
 
@@ -219,6 +230,24 @@ class App:
         client.camera.near = size * 0.005
         client.camera.far = size * 20
 
+    def _busy_ui(self, on, label, failed=None):
+        """Animated progress bar + a loading toast in every open browser tab."""
+        self.progress.visible = on
+        for n in self._notes:
+            try:
+                n.remove()
+            except Exception:
+                pass
+        self._notes = []
+        for c in self.server.get_clients().values():
+            if on:
+                self._notes.append(c.add_notification(label + " …", "This can take a while for large meshes.",
+                                                      loading=True, with_close_button=False))
+            elif failed is not None:
+                c.add_notification(label + " failed", str(failed)[:200], color="red", auto_close_seconds=8.0)
+            else:
+                c.add_notification(label + " — done", "", color="green", auto_close_seconds=2.5)
+
     def _status(self, msg):
         self.status.content = msg
 
@@ -233,6 +262,7 @@ class App:
             self._status(f"file not found: `{path}`")
             return
         self._status(f"loading `{os.path.basename(path)}` …")
+        self._clear_result()
         tm = trimesh.load(path, force="mesh")
         tm.merge_vertices()
         self.mesh_path = path
@@ -246,9 +276,39 @@ class App:
         if path in self.in_file.options:
             self.in_file.value = path
         self._set_frame(tm.vertices)
+        self.job = None  # a new mesh invalidates any previous job / joints
+        self.out_path.value = os.path.join(os.getcwd(), "out", base[:40])
         self._mesh_info()
+        self.show_input.value = True
         self._show_input_mesh()
-        self._status(f"loaded **{os.path.basename(path)}**")
+        self._status(f"loaded **{os.path.basename(path)}** ({len(tm.faces):,} triangles)")
+
+    def _clear_result(self):
+        """Remove a previously opened assembly (parts, markers, arrows,
+        landmarks, joint sliders) from the scene."""
+        sc = self.server.scene
+        for k in list(self.part_nodes):
+            if k.startswith("/parts"):
+                self.part_nodes[k].remove()
+                del self.part_nodes[k]
+        for name in ("/markers", "/arrows", "/landmarks", "/landmarks_lbl"):
+            try:
+                sc.remove_by_name(name)
+            except Exception:
+                pass
+        for h in self.landmark_handles.values():
+            try:
+                h.remove()
+            except Exception:
+                pass
+        self.landmark_handles = {}
+        self._arrow_names = []
+        for h in getattr(self, "_dyn", []):
+            h.remove()
+        self._dyn = []
+        self.sliders = {}
+        self.rig = None
+        self.report_md.content = ""
 
     def _mesh_info(self):
         tm = self.mesh
