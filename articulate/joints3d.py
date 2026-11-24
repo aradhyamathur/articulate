@@ -370,3 +370,38 @@ def complete_landmarks(L):
         if not fin(f"{s}_heel"):
             L[f"{s}_heel"] = L[f"{s}_ankle"] - fr["forward"] * 0.15 * shin - fr["up"] * 0.2 * shin
     return L
+
+
+def limb_sanity(L, inside_fn=None):
+    """Flag landmarks that are probably wrong (for manual review):
+    proportions vs. a humanoid prior, left/right asymmetry, bones running
+    through empty space.  Returns {landmark: reason}."""
+    sus = {}
+    n = lambda a, b: float(np.linalg.norm(np.asarray(L[a]) - np.asarray(L[b])))
+    try:
+        leg = {s: n(f"{s}_hip", f"{s}_knee") + n(f"{s}_knee", f"{s}_ankle") for s in "lr"}
+        arm = {s: n(f"{s}_shoulder", f"{s}_elbow") + n(f"{s}_elbow", f"{s}_wrist") for s in "lr"}
+        torso = n("hip", "chest")
+    except KeyError:
+        return sus
+    legm = max(np.mean(list(leg.values())), 1e-6)
+    for s in "lr":
+        r = arm[s] / legm
+        if not 0.45 <= r <= 1.25:
+            sus[f"{s}_elbow"] = sus[f"{s}_wrist"] = f"arm/leg length ratio {r:.2f} (expected 0.45-1.25)"
+        if not 0.25 <= leg[s] / max(torso, 1e-6) * 0.25 <= 1.0:
+            sus[f"{s}_knee"] = f"leg/torso ratio {leg[s]/torso:.2f}"
+    for a, b in (("l_shoulder", "l_elbow"), ("l_elbow", "l_wrist"), ("l_hip", "l_knee"), ("l_knee", "l_ankle")):
+        ra, rb = "r" + a[1:], "r" + b[1:]
+        q = min(n(a, b), n(ra, rb)) / max(n(a, b), n(ra, rb), 1e-6)
+        if q < 0.6:
+            longer = (a, b) if n(a, b) > n(ra, rb) else (ra, rb)
+            sus.setdefault(longer[1], f"left/right bone length mismatch ({q:.2f})")
+    if inside_fn is not None:
+        for a, b in BONES:
+            t = np.linspace(0.15, 0.85, 15)[:, None]
+            P = np.asarray(L[a]) + t * (np.asarray(L[b]) - np.asarray(L[a]))
+            f = float(np.mean(inside_fn(P)))
+            if f < 0.5:
+                sus.setdefault(b, f"bone {a}-{b} only {100*f:.0f}% inside the model")
+    return sus

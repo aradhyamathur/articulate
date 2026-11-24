@@ -352,6 +352,12 @@ class App:
         job.detect_joints(force=force)
         self._show_landmarks()
         q = getattr(job, "quality", None)
+        sus = getattr(job, "suspect", {}) or {}
+        if sus:
+            self.joint_info.content = ("⚠️ **Suspect landmarks** — fix with *Edit landmarks* or annotate:\n\n" +
+                                       "\n".join(f"- `{k}`: {v}" for k, v in sus.items()))
+            self._status(f"{len(sus)} suspect landmark(s) — please review")
+            return
         if q is not None and q.get("inside", 1) < 0.6:
             self.joint_info.content = ("⚠️ **Low confidence** in the detected skeleton "
                                        f"(bones inside solid: {100*q['inside']:.0f}%). Fix with *Edit landmarks* "

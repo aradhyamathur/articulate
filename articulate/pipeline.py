@@ -41,10 +41,12 @@ class Job:
     def load(self, proxy_faces=300_000):
         t = time.time()
         M, _ = load_solid(self.mesh_path, log=self.log)
+        self.scale = 1.0
         if self.cfg.target_height:
             tm = to_trimesh(M)
             s = self.cfg.target_height / tm.extents.max()
             M = M.scale([s, s, s])
+            self.scale = float(s)
             self.log(f"scaled by {s:.3f}")
         self.solid = M
         self.solid_tm = to_trimesh(M)
@@ -56,8 +58,10 @@ class Job:
         path = os.path.join(self.out, "joints.json")
         if os.path.exists(path) and not force:
             d = json.load(open(path))
-            self.L = {k: np.array(v) for k, v in d["landmarks"].items()}
+            f = getattr(self, "scale", 1.0) / d.get("scale", 1.0)  # joints follow a rescale
+            self.L = {k: np.array(v) * f for k, v in d["landmarks"].items()}
             self.quality = d.get("quality")
+            self.suspect = d.get("suspect", {}) if not d.get("edited") else {}
             self.log("joints: loaded from joints.json (edit it or use the UI to correct)")
             return self.L
         from .joints3d import (body_frame, derive_landmarks, refine_landmarks, skeleton_quality,
@@ -131,12 +135,18 @@ class Job:
         if moved:
             self.log("  snapped inside solid: " + ", ".join(f"{k} {v:.2f}" for k, v in moved.items()))
         fr = body_frame(L)
+        from .joints3d import limb_sanity
+        self.suspect = limb_sanity(L, inside_fn)
+        if self.suspect:
+            self.log("  SUSPECT landmarks (review / annotate manually): " +
+                     "; ".join(f"{k}: {v}" for k, v in self.suspect.items()))
         joints_all = list(self.cfg.joints) + ["l_ankle", "r_ankle"]
         L, radii = refine_landmarks(mesh, L, fr, joints_all, log=self.log)
         self.L = L
         json.dump(dict(landmarks={k: np.asarray(v).tolist() for k, v in L.items()},
                        keypoint_info=info, n_views=len(dets),
-                       quality=best["quality"], up=best["up"].tolist()),
+                       quality=best["quality"], up=best["up"].tolist(), scale=self.scale,
+                       suspect=self.suspect),
                   open(path, "w"), indent=1)
         R.close()
         self.dets = dets
@@ -152,6 +162,7 @@ class Job:
         path = os.path.join(self.out, "joints.json")
         d = json.load(open(path)) if os.path.exists(path) else {}
         d["landmarks"] = {k: np.asarray(v).tolist() for k, v in self.L.items()}
+        d["scale"] = getattr(self, "scale", 1.0)
         d["edited"] = True
         d["source"] = d.get("source", "manual")
         json.dump(d, open(path, "w"), indent=1)
