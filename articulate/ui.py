@@ -176,6 +176,8 @@ class App:
             self.ignore_lim = g.add_checkbox("Ignore ROM limits", initial_value=False)
             self.show_markers = g.add_checkbox("Show joint markers", initial_value=True)
             self.show_markers.on_update(lambda _: self._pose())
+            self.show_arrows = g.add_checkbox("Assembly arrows (exploded)", initial_value=True)
+            self.show_arrows.on_update(lambda _: self._pose())
             breset = g.add_button("Reset pose", icon=viser.Icon.REFRESH)
             breset.on_click(lambda _: self._reset_pose())
             self.parts_folder = g.add_folder("Parts")
@@ -642,6 +644,9 @@ class App:
                 continue
             base = self.joints[self.pin_joint[n]]["parent"] if n in self.pin_joint else n
             R, t = self._world_T(base, cache)
+            if n in self.pin_joint:
+                # exploded: slide the pin out of its hole along the hinge axis
+                t = t + R @ (np.array(self.joints[self.pin_joint[n]]["axis"]) * self._pin_offset(self.pin_joint[n]))
             node.wxyz = quat_from_R(R)
             node.position = t
         for jn, j in self.joints.items():
@@ -650,6 +655,70 @@ class App:
             col = (255, 200, 0) if j["kind"] == "hinge" else (255, 80, 200)
             sc.add_icosphere(f"/markers/{jn}", radius=max(j["knob_radius"] * 0.25, 0.3), color=col,
                              position=p, visible=self.show_markers.value)
+        self._assembly_arrows(cache)
+
+    def _pin_offset(self, jn):
+        """How far a hinge pin is pulled out along its axis in the exploded view."""
+        j = self.joints[jn]
+        hw = j["hardware"]
+        length = hw["pin_to"] - hw["pin_from"]
+        return self.explode.value * (length + 1.5 * j["knob_radius"])
+
+    def _arrow(self, name, a, b, color, label=None):
+        """Line arrow a -> b with a head at b (world units)."""
+        sc = self.server.scene
+        d = b - a
+        L = np.linalg.norm(d)
+        if L < 1e-6:
+            return
+        u = d / L
+        e = np.cross(u, [0, 0, 1.0])
+        if np.linalg.norm(e) < 1e-3:
+            e = np.cross(u, [1.0, 0, 0])
+        e /= np.linalg.norm(e)
+        f = np.cross(u, e)
+        hl = min(0.25 * L, 1.2)
+        segs = [[a, b]]
+        for v in (e, -e, f, -f):
+            segs.append([b, b - u * hl + v * hl * 0.45])
+        pts = np.array(segs, np.float32)
+        cols = np.tile(np.array(color, np.uint8), (len(segs), 2, 1))
+        sc.add_line_segments(name, pts, cols, thickness=3.0, thickness_units="screen")
+        if label:
+            sc.add_label(name + "/label", label, position=tuple((a + b) / 2), font_screen_scale=0.8)
+
+    def _assembly_arrows(self, cache):
+        """In the exploded view: show where each pin slides in (snug fit in
+        the forks, free in the tongue) and where each child snaps onto its
+        ball peg."""
+        sc = self.server.scene
+        for k in list(getattr(self, "_arrow_names", [])):
+            try:
+                sc.remove_by_name(k)
+            except Exception:
+                pass
+        self._arrow_names = []
+        if self.explode.value <= 0.01 or not self.show_arrows.value:
+            return
+        for jn, j in self.joints.items():
+            R, t = self._world_T(j["parent"], cache)
+            c = R @ np.array(j["center"]) + t
+            hw = j["hardware"]
+            if j["kind"] == "hinge":
+                a = R @ np.array(j["axis"])
+                off = self._pin_offset(jn)
+                hole = c + a * hw["pin_to"]                 # where the pin enters the fork
+                tip = c + a * (hw["pin_from"] + off)        # leading end of the pulled-out pin
+                name = f"/arrows/{jn}"
+                self._arrow(name, tip, hole, (255, 140, 0),
+                            f"pin Ø{2*hw['pin_r']:.2f}")
+                self._arrow_names.append(name)
+            elif hw.get("type") == "ball_peg":
+                Rc, tc = self._world_T(j["child"], cache)
+                socket = Rc @ np.array(j["center"]) + tc    # cavity in the exploded child
+                name = f"/arrows/{jn}"
+                self._arrow(name, socket, c, (220, 40, 160), f"snap {jn}")
+                self._arrow_names.append(name)
 
     def _report_md(self):
         r = self.report
