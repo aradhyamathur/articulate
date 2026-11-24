@@ -167,11 +167,21 @@ class Job:
         self.frame = body_frame(L)
         seg = Segmentation(self.proxy, L, self.cfg, log=self.log)
         part_of = segment_map(self.cfg.joints)
-        seg.watershed(part_of)
         specs = build_specs(L, self.frame, seg, part_of, self.cfg, log=self.log)
+        seg.watershed(part_of, specs)
         seg.apply_joint_zones(specs)
+        from .rig import _safe_cone
+        for js in specs:
+            if js.stem_dir is not None and js.hw.get("type") == "ball_peg":
+                js.hw["cone_half_angle_deg"] = _safe_cone(seg, js.c, js.stem_dir,
+                                                          js.hw["carve_len"] + self.cfg.min_wall)
         seg.cleanup()
         seg.region_fields(specs)
+        seg.ensure_links_at_cut_level(specs)
+        for js in specs:
+            if js.stem_dir is not None and js.hw.get("type") == "ball_peg":
+                js.hw["cone_half_angle_deg"] = _safe_cone(seg, js.c, js.stem_dir,
+                                                          js.hw["carve_len"] + self.cfg.min_wall)
         self.seg, self.specs, self.part_of = seg, specs, part_of
         self.log(f"segmentation done in {time.time()-t:.1f}s: parts {seg.part_names}")
 

@@ -120,7 +120,10 @@ def build_specs(L, frame, seg, part_of, cfg, log=print):
             c = c + a * (tp - tm) / 2  # centre the knuckle across the limb
             half = (tp + tm) / 2
             w = max(cfg.tongue_fraction * half, cfg.min_wall + cfg.gap)
-        Rk = max(cfg.knob_factor * r_in, r_in + 2 * seg.grid.pitch)
+        # the waist mostly twists: a big knob would hollow the pelvis where the
+        # hip pegs need to anchor
+        kf = 1.0 if j == "waist" else cfg.knob_factor
+        Rk = max(kf * r_in, r_in + 2 * seg.grid.pitch)
         if kind == "hinge":
             zone_r = np.hypot(half + 2 * seg.grid.pitch, Rk) * 1.3
         else:

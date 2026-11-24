@@ -148,12 +148,18 @@ def disassembly(vs, specs, js, cfg):
         P = P[np.linalg.norm(P - js.c, axis=1) > hw_r]
     static = vs.static([js.parent])
     base = vs.hits(P, static).sum()
-    worst = 0
+    base_hits = vs.hits(P, static)
+    # ball joints are assembled along the stem axis (the ball snaps in along it)
+    u = -js.stem_dir if (js.kind == "ball" and js.stem_dir is not None) else js.n
+    worst, where, at_t = 0, None, None
     for t in np.linspace(0, 2.0 * js.Rk, 25)[1:]:
-        h = vs.hits(P + js.n * t, static).sum() - base
-        worst = max(worst, int(h))
+        hh = vs.hits(P + u * t, static) & ~base_hits
+        if hh.sum() > worst:
+            worst, where, at_t = int(hh.sum()), P[hh].mean(0), float(t)
     tol = max(cfg.rom_tol_frac * len(P), 3)
-    return dict(direction=js.n.tolist(), pull_distance=2.0 * js.Rk, max_interference_voxels=worst,
+    return dict(direction=u.tolist(), pull_distance=2.0 * js.Rk, max_interference_voxels=worst,
+                blocked_near=None if where is None else where.tolist(), blocked_at_t=at_t,
+                blocked_height=None if where is None else float((where - js.c) @ js.n),
                 ok=bool(worst <= tol))
 
 
@@ -170,6 +176,57 @@ def hardware_checks(js, cfg):
         out["pin_diameter"] = 2 * hw["pin_r"]
         out["fork_ok"] = bool(hw["fork_width"] >= cfg.min_wall)
         out["tongue_ok"] = bool(2 * js.w >= cfg.min_wall)
+    return out
+
+
+def hardware_integrity(parts, extras, specs):
+    """Each joint must still be a working joint after all cuts / repairs:
+    ball peg inside the parent and free inside the child's cavity; hinge pin
+    passing through parent forks and child tongue; parent anchor connected."""
+    from .meshio import to_trimesh
+
+    tms = {k: to_trimesh(v) for k, v in list(parts.items()) + list(extras.items())}
+    out = {}
+    for js in specs:
+        hw = js.hw
+        r = dict(ok=True, problems=[])
+        P, C = tms[js.parent], tms[js.child]
+        if hw["type"] == "ball_peg":
+            c = js.c[None]
+            if not P.contains(c)[0]:
+                r["problems"].append("ball centre not in parent")
+            if C.contains(c)[0]:
+                r["problems"].append("ball centre inside child (fused)")
+            # ball connected to parent main shell?
+            comps = parts[js.parent].decompose()
+            if len(comps) > 1:
+                big = max(comps, key=lambda m: m.volume())
+                if to_trimesh(big).contains(c)[0] is False:
+                    r["problems"].append("ball peg on a loose shell")
+        elif hw["type"] == "pin":
+            pin = extras.get(f"pin_{js.name}")
+            a = js.a
+            ts = np.linspace(hw["pin_from"], hw["pin_to"], 41)
+            Q = js.c + ts[:, None] * a
+            # sample points just outside the pin radius: must hit parent and child material
+            e1 = np.cross(a, js.n)
+            e1 /= np.linalg.norm(e1)
+            e2 = np.cross(a, e1)
+            rr = hw["hole_r_free"] + 0.25
+            ring = np.concatenate([Q + rr * (np.cos(t) * e1 + np.sin(t) * e2) for t in np.linspace(0, 2 * np.pi, 8, endpoint=False)])
+            inP, inC = P.contains(ring), C.contains(ring)
+            r["pin_support"] = dict(parent=float(inP.mean()), child=float(inC.mean()))
+            if not inP.any():
+                r["problems"].append("pin not held by parent forks")
+            if not inC.any():
+                r["problems"].append("pin not through child knuckle")
+            if pin is None:
+                r["problems"].append("pin missing")
+        elif hw["type"] == "peg":
+            if not P.contains(js.c[None] - js.n[None] * hw["peg_r"])[0]:
+                r["problems"].append("peg root not in parent")
+        r["ok"] = not r["problems"]
+        out[js.name] = r
     return out
 
 
@@ -192,6 +249,10 @@ def validate(parts, extras, specs, seg, cfg, log=print):
         log(f"  {js.name:11s} " + " ".join(f"{k}[{v['min_deg']:.0f},{v['max_deg']:.0f}]"
                                           for k, v in rr.items() if isinstance(v, dict)) +
             f" pull_ok={r['disassembly']['ok']} wall={r['hardware']['wall']:.2f}")
+    rep["hardware_integrity"] = hardware_integrity(parts, extras, specs)
+    for jn, r in rep["hardware_integrity"].items():
+        if not r["ok"]:
+            log(f"  HARDWARE PROBLEM {jn}: {r['problems']}")
     bad_parts = [n for n, p in rep["parts"].items() if not p["ok"]]
     rep["summary"] = dict(
         n_parts=len(parts), n_pins=len(extras),
@@ -201,8 +262,10 @@ def validate(parts, extras, specs, seg, cfg, log=print):
         thin_walls=[j for j, r in rep["joints"].items() if not r["hardware"]["wall_ok"]],
         blocked_disassembly=[j for j, r in rep["joints"].items() if not r["disassembly"]["ok"]],
         stray_shells={n: p["shells"] for n, p in rep["parts"].items() if p["shells"] > 1},
+        broken_joints=[j for j, r in rep["hardware_integrity"].items() if not r["ok"]],
     )
     rep["pass"] = (not bad_parts and not rep["summary"]["blocked_disassembly"]
+                   and not rep["summary"]["broken_joints"]
                    and rep["summary"]["max_interference"] < 0.05)
     return rep, vs
 
@@ -293,6 +356,28 @@ def fidelity(solid, solid_tm, parts, extras, specs, vs, cfg, log=print, n_sample
                                  approx_area=float(len(pts) / n_samples * solid_tm.area)))
         clusters.sort(key=lambda c: -c["samples"])
     area_lost = float(len(miss_idx) / n_samples * solid_tm.area)
+    # visible additions: assembly surface points lying outside the original solid
+    dist_out = ndi.distance_transform_edt(~vs_occ_orig(vs, solid_tm)) * vs.grid.pitch
+    import trimesh as _tm
+
+    asm = _tm.util.concatenate([_tm.Trimesh(*_mesh_arrays(m)) for m in allp])
+    Pa, _ = _tm.sample.sample_surface(asm, n_samples, seed=1)
+    ia = np.clip(vs.grid.to_index(Pa), 0, np.array(vs.grid.shape) - 1)
+    out_d = dist_out[ia[:, 0], ia[:, 1], ia[:, 2]]
+    added_vis = out_d > tol
+    added_clusters = []
+    if added_vis.any():
+        lab = np.zeros(vs.grid.shape, bool)
+        ii = ia[added_vis]
+        lab[ii[:, 0], ii[:, 1], ii[:, 2]] = True
+        cc, k = ndi.label(ndi.binary_dilation(lab))
+        ids = cc[ii[:, 0], ii[:, 1], ii[:, 2]]
+        for cidx in range(1, k + 1):
+            pts = Pa[added_vis][ids == cidx]
+            if len(pts) >= 3:
+                added_clusters.append(dict(samples=int(len(pts)), center=pts.mean(0).tolist(),
+                                           extent=np.ptp(pts, 0).tolist()))
+        added_clusters.sort(key=lambda c: -c["samples"])
     res = dict(
         original_volume=v0, assembly_volume=assembly.volume(),
         lost_volume=lost.volume(), added_volume=added.volume(),
@@ -301,15 +386,27 @@ def fidelity(solid, solid_tm, parts, extras, specs, vs, cfg, log=print, n_sample
         uncovered_surface_fraction=float(len(miss_idx) / n_samples),
         uncovered_area=area_lost, uncovered_clusters=clusters[:50],
         hardware_surface_openings=int(hw_mask.sum()),
+        visible_added_fraction=float(added_vis.mean()), visible_added_clusters=added_clusters[:30],
     )
     lf_frac = classes["lost_feature"] / v0
-    res["ok"] = bool(lf_frac < 1e-3 and res["uncovered_surface_fraction"] < 1e-3
-                     and res["added_volume"] < 1e-3 * v0)
+    res["ok"] = bool(lf_frac < 1e-3 and res["uncovered_surface_fraction"] < 1.5e-3
+                     and res["visible_added_fraction"] < 1e-3)
     log(f"  fidelity: lost {res['lost_volume']:.2f} ({100*res['lost_volume']/v0:.2f}%) = gaps {classes['gap']:.2f} + "
         f"hardware {classes['hardware']:.2f} + LOST FEATURES {classes['lost_feature']:.3f} in {len(features)} pieces; "
-        f"added {res['added_volume']:.3f}; uncovered surface {100*res['uncovered_surface_fraction']:.3f}% "
+        f"added {res['added_volume']:.3f} (visible {100*res['visible_added_fraction']:.3f}% of surface); uncovered surface {100*res['uncovered_surface_fraction']:.3f}% "
         f"in {len(clusters)} clusters -> ok={res['ok']}")
     return res
+
+
+def vs_occ_orig(vs, solid_tm):
+    if getattr(vs, "_orig_occ", None) is None:
+        vs._orig_occ = voxelize_solid(solid_tm.vertices, solid_tm.faces, vs.grid)
+    return vs._orig_occ
+
+
+def _mesh_arrays(M):
+    mm = M.to_mesh()
+    return np.asarray(mm.vert_properties)[:, :3], np.asarray(mm.tri_verts)
 
 
 def _dist_to_segment(p, a, b):

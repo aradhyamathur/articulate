@@ -41,22 +41,29 @@ def sphere(c, r, seg=64):
     return m3.Manifold.sphere(r, seg).translate(np.asarray(c, float))
 
 
-def joint_hardware(js, solid):
+def joint_hardware(js, solid, envelope=None):
     """Returns (add_to_parent, cut_from_parent, add_to_child, cut_from_child, extra_parts)."""
     hw = js.hw
     if hw["type"] == "ball_peg":
         c, n = js.c, js.n
+        sd = js.stem_dir if js.stem_dir is not None else -n
         ball = sphere(c, hw["ball_r"])
-        stem = cylinder(c, c - n * hw["stem_len"], hw["stem_r"])
-        # keep the stem inside the model envelope
-        add_p = ball + (stem ^ solid)
+        stem = cylinder(c, c + sd * hw["stem_len"], hw["stem_r"])
+        env = envelope if envelope is not None else solid
+        # keep the stem inside the (closed) model envelope; where it crosses an
+        # internal void, an anchor boss bridges it to the parent's material
+        add_p = ball + (stem ^ env)
+        if hw.get("anchor_void_bridge", 0) > 0:
+            t0 = js.Rk + 0.5 * hw["ball_r"]
+            boss = cylinder(c + sd * t0, c + sd * hw["stem_len"], hw["stem_r"] + 0.8 * hw.get("wall", 0.8))
+            add_p = add_p + (boss ^ env)
         cav = sphere(c, hw["cavity_r"])
         L = hw["carve_len"]
-        channel = cylinder(c, c - n * L, hw["channel_r"])
+        channel = cylinder(c, c + sd * L, hw["channel_r"])
         cut_c = cav + channel
         if hw["cone_half_angle_deg"] > 1.0:
             # stem clearance cone, clipped to the carve radius (stays inside)
-            opening = cone(c, -n, hw["cone_half_angle_deg"], L) ^ sphere(c, L)
+            opening = cone(c, sd, hw["cone_half_angle_deg"], L) ^ sphere(c, L)
             cut_c = cut_c + opening
         return add_p, None, None, cut_c, {}
     if hw["type"] == "peg":
@@ -78,6 +85,9 @@ def joint_hardware(js, solid):
 def build_parts(seg, specs, solid, cfg, log=print):
     """solid: manifold of the full-resolution model."""
     parts = {}
+    envelope = None
+    if any(js.hw.get("anchor_void_bridge", 0) > 0 for js in specs):
+        envelope = to_manifold(seg.envelope_mesh()) + solid
     for name in seg.part_names:
         reg = seg.region_mesh(name, -cfg.gap / 2)
         if reg is None:
@@ -94,7 +104,7 @@ def build_parts(seg, specs, solid, cfg, log=print):
     for js in specs:
         if js.parent not in parts or js.child not in parts:
             continue
-        add_p, cut_p, add_c, cut_c, ex = joint_hardware(js, solid)
+        add_p, cut_p, add_c, cut_c, ex = joint_hardware(js, solid, envelope)
         if cut_p is not None:
             parts[js.parent] = parts[js.parent] - cut_p
         if cut_c is not None:
@@ -109,11 +119,11 @@ def build_parts(seg, specs, solid, cfg, log=print):
             parts[js.child] = parts[js.child] + add_c
         for k, v in ex.items():
             extras[k] = v
-    dropped = handle_strays(parts, solid, cfg.gap, log=log, obstacles=list(extras.values()))
+    dropped = handle_strays(parts, solid, cfg.gap, log=log, obstacles=list(extras.values()), specs=specs)
     return parts, extras, dropped
 
 
-def handle_strays(parts, solid, gap, log=print, rel_drop=2e-5, obstacles=()):
+def handle_strays(parts, solid, gap, log=print, rel_drop=2e-5, obstacles=(), specs=()):
     """A cut that grazes thin detail can leave a floating shell inside a part
     (it would print as a loose crumb).  Each stray is re-attached to the part
     it is closest to by filling the clearance gap between them with original
@@ -134,9 +144,14 @@ def handle_strays(parts, solid, gap, log=print, rel_drop=2e-5, obstacles=()):
             if v < rel_drop * total:
                 report["dropped"].append(dict(part=name, volume=v, center=cen, reason="negligible"))
                 continue
+            # a shell holding a joint's ball peg belongs to that joint's parent only
+            bb = np.array(S.bounding_box()).reshape(2, 3)
+            owner = [js for js in specs if js.hw.get("type") == "ball_peg" and js.parent == name
+                     and np.all(js.c >= bb[0] - 1e-6) and np.all(js.c <= bb[1] + 1e-6)]
+            allowed = [name] if owner else names
             # closest part
             best, bd = None, np.inf
-            for other in names:
+            for other in allowed:
                 d = S.min_gap(parts[other], 4 * gap)
                 if d < bd:
                     best, bd = other, d
