@@ -44,7 +44,7 @@ class PoseDetector:
 
 
 def detect_multiview(renderer: Renderer, views, verts, detector: PoseDetector,
-                     roll_retry_thr=0.45, log=None, keep_images=False):
+                     roll_retry_thr=0.45, log=None, keep_images=False, rolls=(0, 90, 270, 180)):
     """Run the detector on every view. Returns list of dicts
     {view, kp (26x2 px), score (26,), mean, img?}. Views that score poorly are
     retried with the camera rolled 90/180/270 deg (handles lying / inverted /
@@ -52,7 +52,7 @@ def detect_multiview(renderer: Renderer, views, verts, detector: PoseDetector,
     out = []
     for i, v0 in enumerate(views):
         best = None
-        for roll in (0, 90, 270, 180):
+        for roll in rolls:
             v = fit_view(rolled(v0, roll), verts)
             img = renderer.render(v)[..., ::-1].copy()
             kp, sc = detector(img)

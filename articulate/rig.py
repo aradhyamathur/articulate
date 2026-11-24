@@ -78,6 +78,7 @@ def _medial_centre(seg, L, j, c, torso):
 def build_specs(L, frame, seg, part_of, cfg, log=print):
     torso = np.linalg.norm(L["chest"] - L["hip"])
     specs = []
+    skipped = []
     for j in cfg.joints:
         pseg, cseg, lm, kind = JOINTS[j]
         kind = "hinge" if kind == "hinge" else "ball"
@@ -93,7 +94,8 @@ def build_specs(L, frame, seg, part_of, cfg, log=print):
         c = _medial_centre(seg, L, j, c, torso)
         r_in = seg.depth_at(c)
         if r_in < 2 * seg.grid.pitch:
-            log(f"  skip {j}: limb too thin at joint (r={r_in:.2f})")
+            log(f"  skip {j}: limb too thin at joint (r={r_in:.2f}) — check the landmark")
+            skipped.append((j, None))
             continue
         a = None
         w = 0.0
@@ -131,8 +133,9 @@ def build_specs(L, frame, seg, part_of, cfg, log=print):
         if kind == "peg":
             rp = r_in - cfg.min_wall - cl
             if rp < 0.35:
-                log(f"  skip {j}: limb too thin for any hardware (r_in={r_in:.2f}); "
-                    f"scale the model up (--height) to articulate it")
+                need = (cfg.min_wall + cl + 0.5) / max(r_in, 1e-6)
+                log(f"  skip {j}: limb too thin for any hardware (r_in={r_in:.2f}); needs ~x{need:.1f} scale")
+                skipped.append((j, need))
                 continue
             hw = dict(type="peg", peg_r=rp, hole_r=rp + cl, peg_len=Rk + 2.5 * rp,
                       wall=r_in - rp - cl)
@@ -153,6 +156,12 @@ def build_specs(L, frame, seg, part_of, cfg, log=print):
         else:
             rp = float(np.clip(cfg.pin_fraction * r_in, cfg.pin_min_r, cfg.pin_max_r))
             rp = min(rp, r_in - cfg.min_wall - cl)
+            if rp < 0.3 or half - w - cfg.gap / 2 < cfg.min_wall * 0.75:
+                need = (cfg.min_wall + cl + cfg.pin_min_r) / max(r_in, 1e-6)
+                log(f"  skip {j}: limb too thin for a pinned hinge (r_in={r_in:.2f}); "
+                    f"needs ~x{need:.1f} scale")
+                skipped.append((j, need))
+                continue
             tp, tm = _extent_along(seg, c, a, 3 * torso)
             hw = dict(type="pin", pin_r=rp, hole_r_free=rp + cl, hole_r_snug=rp + 0.35 * cl,
                       pin_from=-tm + 0.25, pin_to=tp - 0.25, wall=r_in - rp - cl,
@@ -165,4 +174,10 @@ def build_specs(L, frame, seg, part_of, cfg, log=print):
     order = ["waist", "neck", "l_shoulder", "r_shoulder", "l_hip", "r_hip",
              "l_elbow", "r_elbow", "l_knee", "r_knee", "l_wrist", "r_wrist", "l_ankle", "r_ankle"]
     specs.sort(key=lambda s: order.index(s.name))
+    scales = [n for _, n in skipped if n is not None]
+    if scales:
+        h = seg.grid.shape[int(np.argmax(seg.grid.shape))] * seg.grid.pitch
+        log(f"  NOTE {len(skipped)} joint(s) skipped: {[j for j, _ in skipped]}. Printing at "
+            f"~{max(scales):.1f}x (about {max(scales) * h:.0f} mm on the long axis) would allow all of them.")
+    build_specs.skipped = skipped
     return specs

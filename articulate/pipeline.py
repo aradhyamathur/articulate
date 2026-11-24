@@ -57,44 +57,103 @@ class Job:
         if os.path.exists(path) and not force:
             d = json.load(open(path))
             self.L = {k: np.array(v) for k, v in d["landmarks"].items()}
+            self.quality = d.get("quality")
             self.log("joints: loaded from joints.json (edit it or use the UI to correct)")
             return self.L
-        from .joints3d import (body_frame, derive_landmarks, refine_landmarks,
-                               synchronise_flips, triangulate)
+        from .joints3d import (body_frame, derive_landmarks, refine_landmarks, skeleton_quality,
+                               snap_inside, synchronise_flips, triangulate)
         from .pose2d import PoseDetector, detect_multiview
         from .render import Renderer, sphere_views
+        from .voxel import make_grid, voxelize_solid
 
         mesh = self.proxy
         c = mesh.bounds.mean(0)
         r = np.linalg.norm(mesh.extents) / 2
-        up = np.eye(3)[np.argmax(mesh.extents)] if mesh.extents.max() > 1.25 * np.sort(mesh.extents)[1] else np.array([0, 0, 1.0])
+        cg = make_grid(mesh.bounds, mesh.extents.max() / 128, pad=2)
+        cocc = voxelize_solid(mesh.vertices, mesh.faces, cg)
+
+        def inside_fn(P):
+            i = cg.to_index(P)
+            ok = np.all((i >= 0) & (i < cg.shape), 1)
+            res = np.zeros(len(P), bool)
+            res[ok] = cocc[i[ok, 0], i[ok, 1], i[ok, 2]]
+            return res
+
         R = Renderer(mesh, self.cfg.render_size)
-        views = sphere_views(c, r, up, n_az=self.cfg.n_views_az, elevations=self.cfg.view_elevations)
+        det = PoseDetector(mode=self.cfg.pose_mode)
+        sub = mesh.vertices[:: max(1, len(mesh.vertices) // 20000)]
+
+        def solve(up, rolls, n_az, elev):
+            views = sphere_views(c, r, up, n_az=n_az, elevations=elev)
+            dets = detect_multiview(R, views, sub, det, rolls=rolls)
+            if len(dets) < 4:
+                return None
+            flips = synchronise_flips(dets)
+            X, info = triangulate(dets, flips)
+            L = derive_landmarks(X)
+            return dict(dets=dets, flips=flips, X=X, info=info, L=L,
+                        quality=skeleton_quality(L, inside_fn, info), up=up, rolls=rolls)
+
         t = time.time()
-        dets = detect_multiview(R, views, mesh.vertices[:: max(1, len(mesh.vertices) // 20000)], PoseDetector())
-        self.log(f"2D detection on {len(views)} views: {len(dets)} hits in {time.time()-t:.1f}s")
-        if len(dets) < 4:
+        # orientation hypotheses: generated meshes are usually Z-up (STL) or
+        # Y-up (OBJ/GLB); 'any roll' handles lying / inverted poses.
+        if self.cfg.up_axis:
+            ups = [np.asarray(self.cfg.up_axis, float)]
+        else:
+            ups = [np.array([0, 0, 1.0]), np.array([0, 1.0, 0]), np.array([1.0, 0, 0])]
+        hyps = []
+        for up in ups:
+            h = solve(up, (0,), 8, (0, 25))
+            if h:
+                hyps.append(h)
+                self.log(f"  hypothesis up={up.tolist()} upright: {h['quality']}")
+        if hyps:
+            best = max(hyps, key=lambda h: h["quality"]["q"])
+            h = solve(best["up"], (0, 90, 270, 180), 8, (0, 25))
+            if h:
+                hyps.append(h)
+                self.log(f"  hypothesis up={best['up'].tolist()} any-roll: {h['quality']}")
+        if not hyps:
             raise RuntimeError("pose detector found no humanoid in the renders")
-        flips = synchronise_flips(dets, log=self.log)
-        X, info = triangulate(dets, flips)
-        L = derive_landmarks(X)
+        best = max(hyps, key=lambda h: h["quality"]["q"])
+        # final solve with the full view set under the chosen hypothesis
+        h = solve(best["up"], best["rolls"], self.cfg.n_views_az, self.cfg.view_elevations)
+        if h and h["quality"]["q"] >= 0.8 * best["quality"]["q"]:
+            best = h
+        self.log(f"joints: up={best['up'].tolist()} rolls={best['rolls']} quality={best['quality']} "
+                 f"({len(best['dets'])} views, {time.time()-t:.0f}s)")
+        if best["quality"]["inside"] < 0.6:
+            self.log("  WARNING: low skeleton confidence — check/correct joints in the UI (Joints tab)")
+        dets, info, L = best["dets"], best["info"], best["L"]
+        self.quality = best["quality"]
+        limb = [f"{s}_{n}" for s in "lr" for n in ("shoulder", "elbow", "wrist", "hip", "knee", "ankle", "hand", "toe")]
+        L, moved = snap_inside(L, cg, cocc, limb + ["neck", "head", "chest", "hip", "waist"])
+        if moved:
+            self.log("  snapped inside solid: " + ", ".join(f"{k} {v:.2f}" for k, v in moved.items()))
         fr = body_frame(L)
         joints_all = list(self.cfg.joints) + ["l_ankle", "r_ankle"]
         L, radii = refine_landmarks(mesh, L, fr, joints_all, log=self.log)
         self.L = L
         json.dump(dict(landmarks={k: np.asarray(v).tolist() for k, v in L.items()},
-                       keypoint_info=info, n_views=len(dets)),
+                       keypoint_info=info, n_views=len(dets),
+                       quality=best["quality"], up=best["up"].tolist()),
                   open(path, "w"), indent=1)
         R.close()
         self.dets = dets
         return L
 
-    def set_landmarks(self, L):
+    def set_landmarks(self, L, complete=True):
+        """Use externally supplied (e.g. hand-annotated) landmarks."""
+        if complete:
+            from .joints3d import complete_landmarks
+
+            L = complete_landmarks(L)
         self.L = {k: np.asarray(v, float) for k, v in L.items()}
         path = os.path.join(self.out, "joints.json")
         d = json.load(open(path)) if os.path.exists(path) else {}
         d["landmarks"] = {k: np.asarray(v).tolist() for k, v in self.L.items()}
         d["edited"] = True
+        d["source"] = d.get("source", "manual")
         json.dump(d, open(path, "w"), indent=1)
 
     # ------------------------------------------------------------------

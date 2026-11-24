@@ -275,3 +275,98 @@ def refine_landmarks(mesh, L, frame, joints, log=None):
         if not mesh.contains([out[j]])[0] and log:
             log(f"  WARNING {j} landmark outside mesh")
     return out, radii
+
+
+# --------------------------------------------------------------------------
+# skeleton plausibility (used to pick between orientation hypotheses)
+
+BONES = [("l_shoulder", "l_elbow"), ("l_elbow", "l_wrist"), ("r_shoulder", "r_elbow"), ("r_elbow", "r_wrist"),
+         ("l_hip", "l_knee"), ("l_knee", "l_ankle"), ("r_hip", "r_knee"), ("r_knee", "r_ankle"),
+         ("hip", "chest"), ("chest", "head")]
+
+
+def skeleton_quality(L, inside_fn, info=None):
+    """inside: fraction of bone samples inside the solid; sym: L/R bone length
+    agreement; cons: triangulation inlier ratio.  Wrong interpretations (wings
+    read as legs, upside-down figures) put bones through empty space."""
+    pts, ok = [], 0
+    for a, b in BONES:
+        A, B = L.get(a), L.get(b)
+        if A is None or B is None or not (np.all(np.isfinite(A)) and np.all(np.isfinite(B))):
+            continue
+        ok += 1
+        t = np.linspace(0.15, 0.85, 9)[:, None]
+        pts.append(A + t * (B - A))
+    if ok < 6:
+        return dict(q=0.0, inside=0.0, sym=0.0, cons=0.0, complete=ok / len(BONES))
+    inside = float(np.mean(inside_fn(np.concatenate(pts))))
+    syms = []
+    pairs = [(BONES[0], BONES[2]), (BONES[1], BONES[3]), (BONES[4], BONES[6]), (BONES[5], BONES[7])]
+    for (a, b), (c, d) in pairs:
+        try:
+            l1, l2 = np.linalg.norm(L[a] - L[b]), np.linalg.norm(L[c] - L[d])
+            syms.append(min(l1, l2) / max(l1, l2, 1e-9))
+        except Exception:
+            pass
+    sym = float(np.nanmean(syms)) if syms else 0.0
+    cons = 1.0
+    if info is not None:
+        main = [KP[n] for n in ("l_shoulder", "r_shoulder", "l_elbow", "r_elbow", "l_wrist", "r_wrist",
+                                "l_hip", "r_hip", "l_knee", "r_knee", "l_ankle", "r_ankle")]
+        cons = float(np.mean([info[i]["inliers"] / max(info[i]["n"], 1) for i in main]))
+    q = inside ** 2 * sym * (0.5 + cons) * ok / len(BONES)
+    return dict(q=float(q), inside=inside, sym=sym, cons=cons, complete=ok / len(BONES))
+
+
+def snap_inside(L, grid, occ, names):
+    """Move landmarks that fell outside the solid to the nearest interior voxel."""
+    from scipy import ndimage as ndi
+
+    _, ind = ndi.distance_transform_edt(~occ, return_indices=True)
+    out = dict(L)
+    moved = {}
+    for k in names:
+        p = L.get(k)
+        if p is None or not np.all(np.isfinite(p)):
+            continue
+        i = np.clip(grid.to_index(p), 0, np.array(grid.shape) - 1)
+        if occ[tuple(i)]:
+            continue
+        j = ind[:, i[0], i[1], i[2]]
+        q = grid.centers(j[None])[0]
+        moved[k] = float(np.linalg.norm(q - p))
+        out[k] = q
+    return out, moved
+
+
+# --------------------------------------------------------------------------
+# manual annotation support
+
+MANUAL_REQUIRED = ["head", "neck", "l_shoulder", "r_shoulder", "l_elbow", "r_elbow", "l_wrist", "r_wrist",
+                   "l_hip", "r_hip", "l_knee", "r_knee", "l_ankle", "r_ankle"]
+MANUAL_OPTIONAL = ["l_hand", "r_hand", "l_toe", "r_toe", "waist"]
+
+
+def complete_landmarks(L):
+    """Fill derived landmarks from a (possibly hand-annotated) core set."""
+    L = {k: np.asarray(v, float) for k, v in L.items() if v is not None}
+    fin = lambda k: k in L and np.all(np.isfinite(L[k]))
+    missing = [k for k in MANUAL_REQUIRED if not fin(k)]
+    if missing:
+        raise ValueError(f"missing landmarks: {missing}")
+    L["hip"] = (L["l_hip"] + L["r_hip"]) / 2
+    L["chest"] = (L["l_shoulder"] + L["r_shoulder"]) / 2
+    if not fin("waist"):
+        L["waist"] = L["hip"] + 0.38 * (L["chest"] - L["hip"])
+    if not fin("face"):
+        L["face"] = L["head"]
+    fr = body_frame(L)
+    for s in "lr":
+        if not fin(f"{s}_hand"):
+            L[f"{s}_hand"] = L[f"{s}_wrist"] + 0.45 * (L[f"{s}_wrist"] - L[f"{s}_elbow"])
+        shin = np.linalg.norm(L[f"{s}_knee"] - L[f"{s}_ankle"])
+        if not fin(f"{s}_toe"):
+            L[f"{s}_toe"] = L[f"{s}_ankle"] + fr["forward"] * 0.45 * shin - fr["up"] * 0.2 * shin
+        if not fin(f"{s}_heel"):
+            L[f"{s}_heel"] = L[f"{s}_ankle"] - fr["forward"] * 0.15 * shin - fr["up"] * 0.2 * shin
+    return L

@@ -91,7 +91,8 @@ def sphere_views(center, radius, up, n_az=12, elevations=(-20, 0, 25, 50), rolls
 
 
 class Renderer:
-    def __init__(self, mesh: trimesh.Trimesh, size=512, color=(0.75, 0.75, 0.75)):
+    def __init__(self, mesh: trimesh.Trimesh, size=512, color=(0.75, 0.75, 0.75), bg=(150, 150, 150)):
+        self.bg = np.array(bg, np.uint8)
         import pyrender
 
         self.pyrender = pyrender
@@ -120,6 +121,8 @@ class Renderer:
         col, dep = self.r.render(self.scene)
         self.scene.remove_node(cn)
         self.scene.remove_node(ln)
+        col = col.copy()
+        col[dep == 0] = self.bg  # neutral studio background (detectors dislike pure black)
         return (col, dep) if depth else col
 
     def close(self):

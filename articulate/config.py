@@ -27,6 +27,8 @@ class Config:
     n_views_az: int = 12
     view_elevations: tuple = (-15, 10, 35)
     render_size: int = 512
+    pose_mode: str = "performance"       # rtmlib: lightweight | balanced | performance
+    up_axis: tuple | None = None         # force model up axis, e.g. (0,0,1)
 
     def to_dict(self):
         return asdict(self)
