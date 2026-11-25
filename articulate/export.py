@@ -3,6 +3,8 @@ from __future__ import annotations
 
 import colorsys
 import json
+import shutil
+import time
 import os
 
 import numpy as np
@@ -150,10 +152,51 @@ def verify_stl(path):
     return res
 
 
+def timestamped_dir(out):
+    """OUT/exports/YYYYmmdd-HHMMSS (suffixed if that second is already taken)."""
+    base = os.path.join(out, "exports", time.strftime("%Y%m%d-%H%M%S"))
+    d, i = base, 1
+    while os.path.exists(d):
+        d, i = f"{base}_{i}", i + 1
+    os.makedirs(d)
+    return d
+
+
+def write_snapshot(job, pdir, snap):
+    """Copy every exported part STL (flat) + report/rig/preview into snap."""
+    names = [f for f in sorted(os.listdir(pdir)) if f.endswith(".stl")]
+    for f in names:
+        shutil.copy2(os.path.join(pdir, f), os.path.join(snap, f))
+    for f in ("rig.json", "report.json", "figure.urdf", "preview.png", "joints.json"):
+        if os.path.exists(os.path.join(job.out, f)):
+            shutil.copy2(os.path.join(job.out, f), os.path.join(snap, f))
+    pins = {js.name: 2 * js.hw["pin_r"] for js in job.specs if "pin_r" in js.hw}
+    with open(os.path.join(snap, "PARTS.txt"), "w") as fh:
+        fh.write(f"source: {os.path.abspath(job.mesh_path)}\n")
+        fh.write(f"exported: {time.strftime('%Y-%m-%d %H:%M:%S')}\n")
+        fh.write(f"checks passed: {job.report.get('pass')}\n")
+        fh.write(f"relief: {job.cfg.relief}\n\n")
+        for f in names:
+            n = f[:-4]
+            what = "hinge pin" if n in job.extras else "body part"
+            extra = ""
+            if n.startswith("pin_") and n[4:] in pins:
+                extra = f" (diameter {pins[n[4:]]:.2f} mm; or use rod/filament of that size)"
+            fh.write(f"{f:28s} {what}{extra}\n")
+    return names
+
+
 def export_all(job):
     out = job.out
     pdir = os.path.join(out, "parts")
     os.makedirs(pdir, exist_ok=True)
+    # stale STLs from an earlier build with other joints must not linger
+    for f in os.listdir(pdir):
+        if f.endswith(".stl") and f[:-4] not in job.parts and f[:-4] not in job.extras:
+            os.remove(os.path.join(pdir, f))
+    snap = timestamped_dir(out) if getattr(job.cfg, "export_timestamped", True) else None
+    if snap:
+        job.report["export_dir"] = os.path.abspath(snap)
     cols = palette(len(job.parts))
     scene = trimesh.Scene()
     for (name, M), col in zip(job.parts.items(), cols):
@@ -193,4 +236,7 @@ def export_all(job):
         render_previews(job, os.path.join(out, "preview.png"))
     except Exception as e:  # previews are optional
         job.log(f"preview failed: {e}")
+    if snap:
+        names = write_snapshot(job, pdir, snap)
+        job.log(f"{len(names)} part STLs written to {snap}")
     job.log(f"exported to {out}")

@@ -103,7 +103,8 @@ tilt +40°, left elbow +30°, right hip tilt +30°) with every check still passi
   per joint, self-collision pairs). In the exploded view the hinge pins slide
   out along their axes with arrows to their holes (labelled with the pin
   diameter) and arrows show where each child snaps onto its ball peg.
-* **Build** also has the joint-relief options (enable, notch angle, thinning).
+* **Build** also has the joint-relief options (enable, notch angle, thinning)
+  and the *Timestamped STL export* toggle (on by default).
 * Long tasks show an animated progress bar and loading toasts; loading a new
   mesh clears the previous assembly.
 
@@ -113,6 +114,13 @@ tilt +40°, left elbow +30°, right hip tilt +30°) with every check still passi
 metal rod / filament of the same diameter; ball pegs are part of the parent
 body part), `assembly.glb`, `rig.json`, `figure.urdf`, `report.json`,
 `preview.png`, `joints.json` (editable landmarks), `log.txt`.
+
+By default every build also writes **all parts as separate STLs** (body parts
+and hinge pins) into a fresh timestamped folder `OUT/exports/YYYYmmdd-HHMMSS/`,
+together with `PARTS.txt` (part list, pin diameters, pass/fail), `report.json`,
+`rig.json`, `figure.urdf`, `preview.png` and `joints.json`, so earlier builds are
+never overwritten. Turn off with `--no-timestamped` or the UI's *Timestamped STL
+export* checkbox. A timestamped folder can be opened in the UI like any result.
 
 Methodology write-up: [`docs/methodology.pdf`](docs/methodology.pdf)
 (source `docs/methodology.tex`).

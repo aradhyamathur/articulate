@@ -36,6 +36,9 @@ class Config:
     relief_thin: float = 0.3
     pose_samples: int = 64               # random combined poses for self-collision check
     up_axis: tuple | None = None         # force model up axis, e.g. (0,0,1)
+    # also write every part (bodies + pins) as its own STL into a fresh
+    # timestamped folder OUT/exports/YYYYmmdd-HHMMSS/ so earlier builds are kept
+    export_timestamped: bool = True
 
     def to_dict(self):
         return asdict(self)

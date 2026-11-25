@@ -170,6 +170,9 @@ class App:
                                                  initial_value=c.relief_angle_deg)
                 self.p_relief_thin = g.add_slider("Skin thinning (mm)", min=0.0, max=1.0, step=0.05,
                                                   initial_value=c.relief_thin)
+            self.p_tsexport = g.add_checkbox("Timestamped STL export", initial_value=c.export_timestamped,
+                                             hint="also write every part + pin as its own STL to "
+                                                  "OUT/exports/YYYYmmdd-HHMMSS/")
             bb = g.add_button("Build articulated parts", icon=viser.Icon.PLAYER_PLAY)
             bb.on_click(lambda _: self._bg(self.build))
             self.open_path = g.add_text("Open result dir", initial_value="")
@@ -390,6 +393,7 @@ class App:
         c.relief = bool(self.p_relief.value)
         c.relief_angle_deg = float(self.p_relief_ang.value)
         c.relief_thin = float(self.p_relief_thin.value)
+        c.export_timestamped = bool(self.p_tsexport.value)
         c.target_height = self.height.value or None
         out = self.out_path.value.strip()
         path = self.mesh_path
@@ -592,7 +596,9 @@ class App:
         job.build()
         job.validate()
         job.export()
-        self._status(f"built in {time.time()-t:.0f}s — pass={job.report['pass']}")
+        ed = job.report.get("export_dir")
+        self._status(f"built in {time.time()-t:.0f}s — pass={job.report['pass']}"
+                     + (f" — part STLs in {ed}" if ed else ""))
         self.open_result(job.out)
 
     # ------------------------------------------------------------- assembly
@@ -611,7 +617,10 @@ class App:
             h.remove()
         self.landmark_handles = {}
         names = rig["parts"] + rig["pins"]
-        meshes = {n: trimesh.load(os.path.join(out, "parts", n + ".stl")) for n in names}
+        pdir = os.path.join(out, "parts")
+        if not os.path.isdir(pdir):  # timestamped export: STLs sit next to rig.json
+            pdir = out
+        meshes = {n: trimesh.load(os.path.join(pdir, n + ".stl")) for n in names}
         total = sum(len(m.faces) for m in meshes.values())
         budget = 600_000
         cols = palette(len(rig["parts"]))
