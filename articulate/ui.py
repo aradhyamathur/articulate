@@ -838,8 +838,11 @@ def main():
     ap.add_argument("--out", default=None, help="open an existing result directory")
     ap.add_argument("--data", nargs="*", default=["data", os.path.expanduser("~/Downloads")])
     a = ap.parse_args()
-    App(a.port, a.mesh, a.out, a.data)
-    print(f"Articulate UI on http://localhost:{a.port}")
+    app = App(a.port, a.mesh, a.out, a.data)
+    port = app.server.get_port()
+    if port != a.port:
+        print(f"NOTE: port {a.port} is busy (another Articulate UI still running?) -> using {port}")
+    print(f"Articulate UI on http://localhost:{port}")
     while True:
         time.sleep(3600)
 
