@@ -92,7 +92,10 @@ tilt +40°, left elbow +30°, right hip tilt +30°) with every check still passi
 ## UI (viser, browser)
 
 * **Mesh** — load, inspect (tris, watertight, boundary / non-manifold edges),
-  quadric decimation (target count or ratio, quality, boundary), revert, save.
+  **Make manifold** (staged repair: duplicate / non-manifold faces and
+  vertices, hole closing, local cut-and-re-cap of edges that still fail,
+  voxel rebuild only as a last resort), quadric decimation (target count or
+  ratio, quality, boundary), revert, save.
 * **Joints** — preset, output dir, rescale, auto-detect, edit landmarks with
   gizmos, **manual annotation** (click-to-place, auto-advance, remove, finish).
   Low-confidence or suspect detections are called out.

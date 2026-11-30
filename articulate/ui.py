@@ -98,6 +98,10 @@ class App:
             b = g.add_button("Load mesh", icon=viser.Icon.UPLOAD)
             b.on_click(lambda _: self._bg(self.load_mesh, self.in_path.value.strip() or self.in_file.value))
             self.mesh_info = g.add_markdown("")
+            bm = g.add_button("Make manifold", icon=viser.Icon.TOOL,
+                              hint="repair into a closed 2-manifold solid: remove duplicate / non-manifold "
+                                   "faces and vertices, close holes, fix orientation, resolve self-intersections")
+            bm.on_click(lambda _: self._bg(self.do_make_manifold))
             with g.add_folder("Decimation"):
                 self.dec_target = g.add_number("Target triangles", initial_value=200_000, min=1000, step=1000)
                 self.dec_ratio = g.add_slider("…or ratio", min=0.01, max=1.0, step=0.01, initial_value=1.0)
@@ -204,6 +208,7 @@ class App:
             return
 
         label = {"load_mesh": "Loading mesh", "do_decimate": "Decimating", "revert_mesh": "Reverting mesh",
+                 "do_make_manifold": "Making manifold",
                  "save_mesh": "Saving mesh", "detect": "Detecting joints", "build": "Building articulated parts",
                  "open_result": "Opening result", "start_annotation": "Preparing annotation",
                  "finish_annotation": "Saving annotation", "save_landmarks": "Saving joints"}.get(fn.__name__, "Working")
@@ -328,7 +333,8 @@ class App:
             f"| | |\n|---|---|\n| triangles | {len(tm.faces):,} (orig {len(self.mesh_orig.faces):,}) |\n"
             f"| vertices | {len(tm.vertices):,} |\n| extents | {np.round(tm.extents, 2).tolist()} |\n"
             f"| watertight | {tm.is_watertight} |\n| boundary edges | {int((cnt == 1).sum())} |\n"
-            f"| non-manifold edges | {int((cnt > 2).sum())} |\n| shells | {len(tm.split(only_watertight=False)) if len(tm.faces) < 600000 else 'n/a'} |")
+            f"| non-manifold edges | {int((cnt > 2).sum())} |\n"
+            f"| 2-manifold solid | {'yes' if tm.is_watertight and (cnt == 2).all() else '**no** — use *Make manifold*'} |\n| shells | {len(tm.split(only_watertight=False)) if len(tm.faces) < 600000 else 'n/a'} |")
 
     def _show_job_mesh(self):
         """Show the job's (repaired / rescaled) solid so clicks and landmarks align."""
@@ -368,6 +374,25 @@ class App:
         self._mesh_info()
         self._show_input_mesh()
         self._status(f"decimated to {len(self.mesh.faces):,} tris in {time.time()-t:.1f}s{err}")
+
+    def do_make_manifold(self):
+        from .meshio import make_manifold, topology
+
+        if self.mesh is None:
+            return
+        before = topology(self.mesh)
+        t = time.time()
+        msgs = []
+        self.mesh = make_manifold(self.mesh, log=msgs.append)
+        after = topology(self.mesh)
+        self._mesh_info()
+        self._show_input_mesh()
+        ok = after["watertight"] and after["non_manifold_edges"] == 0
+        self._status(f"make manifold ({time.time()-t:.1f}s): boundary edges {before['boundary_edges']} → "
+                     f"{after['boundary_edges']}, non-manifold edges {before['non_manifold_edges']} → "
+                     f"{after['non_manifold_edges']}, tris {before['tris']:,} → {after['tris']:,} — "
+                     + ("**manifold**" if ok else "still NOT manifold")
+                     + ("" if not msgs else "  \n" + "  \n".join(m.strip() for m in msgs if "skipped" not in m)))
 
     def revert_mesh(self):
         self.mesh = self.mesh_orig
