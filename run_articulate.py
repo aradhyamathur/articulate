@@ -20,6 +20,17 @@ def main():
     ap.add_argument("--relief-angle", type=float, default=None, help="notch half-angle in degrees (default 15)")
     ap.add_argument("--relief-thin", type=float, default=None, help="skin thinning near joints in mm (default 0.3)")
     ap.add_argument("--voxels", type=int, default=None)
+    ap.add_argument("--no-limb-bound", action="store_true",
+                    help="cut limb joints with unbounded planes (old behaviour; arms/legs touching the body may take torso)")
+    ap.add_argument("--no-auto-relief", action="store_true",
+                    help="don't chamfer cup rims of joints whose motion is blocked by their parent (egg-cup trim)")
+    ap.add_argument("--no-lock", action="store_true", help="no lock-in nubs on ball pegs / hinge tongues")
+    ap.add_argument("--lock-interference", type=float, default=None,
+                    help="how far lock nubs press into the mating surface in mm (default 0.08)")
+    ap.add_argument("--device", default=None, choices=["auto", "cuda", "cpu"],
+                    help="where the pose network runs: auto (default: GPU if usable, CPU fallback)")
+    ap.add_argument("--no-joint-tests", action="store_true",
+                    help="don't export the per-joint test coupons (OUT/joint_tests/)")
     ap.add_argument("--no-timestamped", action="store_true",
                     help="don't also copy the part STLs into OUT/exports/YYYYmmdd-HHMMSS/")
     a = ap.parse_args()
@@ -35,6 +46,12 @@ def main():
     if a.relief_thin is not None: cfg.relief_thin = a.relief_thin
     if a.voxels: cfg.voxels_long_axis = a.voxels
     if a.no_timestamped: cfg.export_timestamped = False
+    if a.no_limb_bound: cfg.limb_bound = False
+    if a.no_auto_relief: cfg.auto_relief = False
+    if a.no_lock: cfg.lock = False
+    if a.lock_interference is not None: cfg.lock_interference = a.lock_interference
+    if a.no_joint_tests: cfg.joint_tests = False
+    if a.device: cfg.device = a.device
     rep = Job(a.mesh, a.out, cfg).run(force_detect=a.redetect)
     print(json.dumps(rep["summary"], indent=1))
     sys.exit(0 if rep["pass"] else 2)

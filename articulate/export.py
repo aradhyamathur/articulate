@@ -186,6 +186,103 @@ def write_snapshot(job, pdir, snap):
     return names
 
 
+def _crop_box(c, ex, ey, ez, lo, hi):
+    """Box in the frame (ex, ey, ez) at c covering [lo, hi] (3-vectors)."""
+    import manifold3d as m3
+
+    lo, hi = np.asarray(lo, float), np.asarray(hi, float)
+    B = m3.Manifold.cube(hi - lo).translate(lo)
+    T = np.zeros((3, 4))
+    T[:, :3] = np.stack([ex, ey, ez], 1)
+    T[:, 3] = c
+    return B.transform(T)
+
+
+def joint_coupons(job):
+    """Each joint cut out of the finished parts as a small test print:
+    {joint: {"parent": M, "child": M, "pin": M | None}} in assembled position.
+    The crop faces are flat (print bed side), the joint hardware, cup rim,
+    relief and lock nubs are exactly those of the full figure."""
+    from .build import _frame
+
+    out = {}
+    for js in job.specs:
+        if js.parent not in job.parts or js.child not in job.parts:
+            continue
+        hw = js.hw
+        n = js.n
+        if js.kind == "hinge":
+            ea = js.a
+            e = np.cross(n, ea)
+            e /= np.linalg.norm(e)
+            R = 1.15 * js.zone_r
+            s0, s1 = hw.get("pin_from", -R) - 0.6, hw.get("pin_to", R) + 0.6
+            # forks reach h = +Rk, the tongue's knuckle h = -Rk
+            pbox = _crop_box(js.c, e, ea, n, (-R, s0, -R), (R, s1, js.Rk + 0.6))
+            cbox = _crop_box(js.c, e, ea, n, (-R, s0, -(js.Rk + 0.6)), (R, s1, R))
+        else:
+            sd = js.stem_dir if js.stem_dir is not None else -n
+            F = _frame(-sd)  # z along the insertion direction (parent -> child)
+            R = 1.15 * js.zone_r
+            depth = max(hw.get("stem_len", 0.0) + 0.8, R)
+            pbox = _crop_box(js.c, F[:, 0], F[:, 1], F[:, 2], (-R, -R, -depth), (R, R, 0.6))
+            cbox = _crop_box(js.c, F[:, 0], F[:, 1], F[:, 2], (-R, -R, -(js.Rk + 0.6)), (R, R, R))
+        res = {}
+        for role, part, box in (("parent", js.parent, pbox), ("child", js.child, cbox)):
+            comps = sorted((job.parts[part] ^ box).decompose(), key=lambda m: -m.volume())
+            if not comps:
+                continue
+            keep = comps[0]
+            if js.kind == "ball" and role == "parent":
+                # the ball peg must be on the coupon: keep the shell holding its centre
+                for cmp in comps:
+                    if to_trimesh(cmp).contains(js.c[None])[0]:
+                        keep = cmp
+                        break
+            res[role] = (part, keep)
+        pin = job.extras.get(f"pin_{js.name}")
+        res["pin"] = ("pin", pin) if pin is not None else None
+        out[js.name] = res
+    return out
+
+
+def write_joint_tests(job, d):
+    """Write the joint coupons to d/<joint>__parent_<part>.stl etc."""
+    os.makedirs(d, exist_ok=True)
+    for f in os.listdir(d):
+        if f.endswith(".stl"):
+            os.remove(os.path.join(d, f))
+    lines, checks = [], {}
+    for jn, res in joint_coupons(job).items():
+        js = next(j for j in job.specs if j.name == jn)
+        for role in ("parent", "child", "pin"):
+            if not res.get(role):
+                continue
+            part, M = res[role]
+            f = f"{jn}__{role}.stl" if role == "pin" else f"{jn}__{role}_{part}.stl"
+            to_trimesh(M, separate_kissing=True).export(os.path.join(d, f))
+            checks[f] = verify_stl(os.path.join(d, f))
+        hw = js.hw
+        desc = {"ball_peg": f"ball peg d={2*hw.get('ball_r',0):.2f} in cavity d={2*hw.get('cavity_r',0):.2f}, "
+                            f"snap opening d={2*hw.get('channel_r',0):.2f}",
+                "pin": f"hinge pin d={2*hw.get('pin_r',0):.2f} (snug hole d={2*hw.get('hole_r_snug',0):.2f}, "
+                       f"free hole d={2*hw.get('hole_r_free',0):.2f})",
+                "peg": f"twist peg d={2*hw.get('peg_r',0):.2f}"}.get(hw.get("type"), "")
+        lock = (f"; lock nubs x{hw['lock_nubs']} r={hw['lock_nub_r']:.2f} interference {hw['lock_interference']:.2f}"
+                if hw.get("lock_nubs") else "; no lock nubs")
+        rel = f"; cup-rim relief {hw['relief_deg']:.0f} deg" if hw.get("relief_deg") else ""
+        lines.append(f"{jn:11s} {js.kind:5s} {desc}{lock}{rel}")
+    with open(os.path.join(d, "JOINT_TESTS.txt"), "w") as fh:
+        fh.write("Joint test coupons: each joint cut out of the finished parts (assembled position,\n"
+                 "flat crop faces for the print bed).  Print a pair to check snap-in, hold and range\n"
+                 "of motion before printing the whole figure; tune gap / hw_clearance /\n"
+                 "lock_interference and rebuild if it is too loose or too tight.\n\n")
+        fh.write("\n".join(lines) + "\n")
+    bad = [f for f, c in checks.items() if not c["printable"]]
+    job.log(f"joint test coupons: {len(checks)} STLs in {d}" + (f"; NOT printable: {bad}" if bad else ""))
+    return checks
+
+
 def export_all(job):
     out = job.out
     pdir = os.path.join(out, "parts")
@@ -221,6 +318,14 @@ def export_all(job):
     job.report["pass"] = bool(job.report["pass"] and not bad)
     job.log(f"STL check: {len(checks) - len(bad)}/{len(checks)} parts watertight 2-manifold" +
             (f"; FAILED: {bad}" if bad else ""))
+    if getattr(job.cfg, "joint_tests", False) and job.specs:
+        tdir = os.path.join(out, "joint_tests")
+        try:
+            job.report["joint_tests"] = write_joint_tests(job, tdir)
+            if snap:
+                shutil.copytree(tdir, os.path.join(snap, "joint_tests"))
+        except Exception as e:  # coupons are optional
+            job.log(f"joint test coupons failed: {e}")
     rig = dict(
         source=os.path.abspath(job.mesh_path),
         config=job.cfg.to_dict(),

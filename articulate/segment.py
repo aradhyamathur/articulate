@@ -43,21 +43,37 @@ class JointSpec:
     zone_r: float = 0.0
     hw: dict = field(default_factory=dict)
     stem_dir: np.ndarray | None = None  # direction of the parent anchor (default -n)
+    # limb-bounded cutter: the child side of the cut is not an infinite
+    # half-space but stops at a plane parallel to the limb on its medial side
+    # (unit normal m pointing from the limb towards the body, offset R_lim from
+    # c).  Arms hanging against the torso / legs pressed together: the tilted
+    # cut plane would otherwise slice through the body next to the limb.
+    m: np.ndarray | None = None
+    R_lim: float = np.inf
+    lock: object = None  # manifold of the lock-in nubs (designed interference)
+
+    def child_side(self, X):
+        """Signed field of the (bounded) child half-space, negative inside."""
+        d = X - self.c
+        H = -(d @ self.n)
+        if self.m is not None and np.isfinite(self.R_lim):
+            H = np.maximum(H, d @ self.m - self.R_lim)
+        return H
 
     def phi(self, X):
         d = X - self.c
-        h = d @ self.n
+        H = self.child_side(X)
         if self.kind == "hinge":
             s = d @ self.a
             rho = np.linalg.norm(d - s[..., None] * self.a, axis=-1)
-            phiA = np.minimum(-h, rho - self.Rk)
-            phiB = np.maximum(-h, self.Rk - rho)
+            phiA = np.minimum(H, rho - self.Rk)
+            phiB = np.maximum(H, self.Rk - rho)
             band = np.abs(s) - self.w
             return np.minimum(np.maximum(band, phiA), np.maximum(-band, phiB))
         if self.kind == "peg":  # twist only: plain cut plane
-            return -h
+            return H
         rho = np.linalg.norm(d, axis=-1)
-        return np.minimum(-h, rho - self.Rk)
+        return np.minimum(H, rho - self.Rk)
 
     def to_dict(self):
         return dict(name=self.name, kind=self.kind, parent=self.parent, child=self.child,
@@ -65,7 +81,9 @@ class JointSpec:
                     axis=None if self.a is None else self.a.tolist(),
                     r_in=self.r_in, knob_radius=self.Rk, tongue_half_width=self.w,
                     zone_radius=self.zone_r, hardware=self.hw,
-                    stem_dir=None if self.stem_dir is None else self.stem_dir.tolist())
+                    stem_dir=None if self.stem_dir is None else self.stem_dir.tolist(),
+                    medial=None if self.m is None else self.m.tolist(),
+                    limb_bound=float(self.R_lim) if np.isfinite(self.R_lim) else None)
 
 
 # ---------------------------------------------------------------------------
@@ -229,9 +247,10 @@ class Segmentation:
         X = self.grid.centers(ii)
         d = np.linalg.norm(X - js.c, axis=1).reshape(sub.shape)
         h = ((X - js.c) @ js.n).reshape(sub.shape)
+        Hc = js.child_side(X).reshape(sub.shape)
         inzone = d < js.zone_r
         inball = d < R2
-        for src, dst, side in ((P, C, h > 0), (C, P, h < 0)):
+        for src, dst, side in ((P, C, Hc < 0), (C, P, h < 0)):
             seed = inzone & (sub == dst) & side
             cand = (sub == src) & side & ~inzone & inball
             lab, k = ndi.label(cand | seed)
@@ -445,14 +464,36 @@ class Segmentation:
         self.ext = ext
         names = self.part_names
         fields = {}
-        X = None
+        # Memory / time: each part's distance transforms run on a crop around
+        # its material and its joint zones (+ margin); outside the crop the
+        # field is a constant FAR > 0.  All consumers only test the sign or
+        # compare fields near material, so this is exact where it matters.
+        # float32: values are mm-scale signed distances.
+        k = 6 + int(np.ceil(self.cfg.gap / p))
+        FAR = np.float32((k + 1) * p)
+        shape = np.array(self.grid.shape)
         for i, name in enumerate(names, start=1):
-            m = ext == i
-            d_out = ndi.distance_transform_edt(~m)
-            d_in = ndi.distance_transform_edt(m)
-            f = np.where(m, -(d_in - 0.5), d_out - 0.5) * p
-            f = ndi.gaussian_filter(f, 0.7)
-            fields[name] = f
+            nz = np.argwhere(self.labels == i)
+            f_full = np.full(self.grid.shape, FAR, np.float32)
+            if len(nz) == 0:
+                fields[name] = f_full
+                continue
+            lo, hi = nz.min(0), nz.max(0) + 1
+            for js in specs:
+                if name in (js.parent, js.child):
+                    r = js.zone_r * (2.5 if js.kind == "hinge" else 1.5)
+                    lo = np.minimum(lo, self.grid.to_index(js.c - r))
+                    hi = np.maximum(hi, self.grid.to_index(js.c + r) + 1)
+            lo = np.maximum(lo - k, 0)
+            hi = np.minimum(hi + k, shape)
+            sl = tuple(slice(a, b) for a, b in zip(lo, hi))
+            m = ext[sl] == i
+            d_out = ndi.distance_transform_edt(~m).astype(np.float32)
+            d_in = ndi.distance_transform_edt(m).astype(np.float32)
+            f = np.where(m, -(d_in - 0.5), d_out - 0.5) * np.float32(p)
+            del d_out, d_in
+            f_full[sl] = np.minimum(ndi.gaussian_filter(f, 0.7), FAR)
+            fields[name] = f_full
         # analytic override inside joint zones
         for js in specs:
             P, C = names.index(js.parent) + 1, names.index(js.child) + 1
@@ -473,19 +514,27 @@ class Segmentation:
             fu = np.minimum(fc, fp)
             fields[js.child][sl] = wgt * np.maximum(fu, ph) + (1 - wgt) * fc
             fields[js.parent][sl] = wgt * np.maximum(fu, -ph) + (1 - wgt) * fp
-        if self.cfg.relief:
+        if any(self.relief_deg(js) for js in specs):
             self._apply_relief(specs, fields, ext)
         self.fields = fields
         if fix_islands:
             self._fix_field_islands(specs)
         return self.fields
 
-    def relief_field(self, js, X):
+    def relief_deg(self, js):
+        """Relief angle of a joint: per-joint (auto relief) or global, None = off."""
+        if js.kind == "peg":
+            return None
+        if js.hw.get("relief_deg"):
+            return float(js.hw["relief_deg"])
+        return self.cfg.relief_angle_deg if self.cfg.relief else None
+
+    def relief_field(self, js, X, angle_deg=None):
         """Positive inside the relief region of a joint (material removed from
         both parent and child), approx. signed distance.
         hinge: V-notch about the hinge axis  |h| < tan(a) (rho - R)
         ball : conical chamfer around the knob |h| < tan(a) (|d| - R)"""
-        a = np.radians(self.cfg.relief_angle_deg)
+        a = np.radians(angle_deg if angle_deg is not None else self.cfg.relief_angle_deg)
         d = X - js.c
         h = d @ js.n
         if js.kind == "hinge":
@@ -501,10 +550,13 @@ class Segmentation:
         third parts (weapons, capes) inside the zone are untouched."""
         names = self.part_names
         p = self.grid.pitch
-        thin = self.cfg.relief_thin
         for js in specs:
-            if js.kind == "peg":
+            ang = self.relief_deg(js)
+            if not ang:
                 continue
+            # skin thinning only with the global relief option; the automatic
+            # egg-cup trim only chamfers the seam
+            thin = self.cfg.relief_thin if self.cfg.relief else 0.0
             P, C = names.index(js.parent) + 1, names.index(js.child) + 1
             r = js.zone_r
             lo = np.maximum(self.grid.to_index(js.c - r) - 1, 0)
@@ -517,7 +569,7 @@ class Segmentation:
             w = np.clip((r - dist) / (0.3 * r), 0, 1)
             w = w * w * (3 - 2 * w)
             mine = (ext[sl] == P) | (ext[sl] == C)
-            q = self.relief_field(js, X).reshape(shape)
+            q = self.relief_field(js, X, ang).reshape(shape)
             if thin > 0:
                 # thin the outer skin near the joint - but only where the local
                 # material is thick enough to keep min_wall afterwards (thin armour
@@ -532,7 +584,7 @@ class Segmentation:
             q = np.where(mine, q, -1e3)
             for nm in (js.parent, js.child):
                 fields[nm][sl] = np.maximum(fields[nm][sl], q)
-            self.log(f"  relief {js.name}: notch {self.cfg.relief_angle_deg:.0f} deg, thin {thin:.2f}")
+            self.log(f"  relief {js.name}: notch {ang:.0f} deg, thin {thin:.2f}")
 
     def _fix_field_islands(self, specs, max_iter=3):
         """After the analytic joint fields are blended in, a part's region can
@@ -553,9 +605,17 @@ class Segmentation:
                 i = np.clip(self.grid.to_index(q), 0, np.array(self.grid.shape) - 1)
                 protected.append((names.index(js.parent), tuple(i), js.name))
         for it in range(max_iter):
-            stack = np.stack([F[n] for n in names])
-            own = np.argmin(stack, 0)
-            inside = occ & (np.min(stack, 0) < -g / 2)
+            # running min / argmin instead of stacking every part's field
+            # (n_parts x grid floats)
+            fmin = F[names[0]].copy()
+            own = np.zeros(fmin.shape, np.int16)
+            for x in range(1, len(names)):
+                better = F[names[x]] < fmin
+                fmin[better] = F[names[x]][better]
+                own[better] = x
+                del better
+            inside = occ & (fmin < -g / 2)
+            del fmin
             moved = 0
             for i, n in enumerate(names):
                 m = inside & (own == i)

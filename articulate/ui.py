@@ -127,6 +127,11 @@ class App:
                                          initial_value=PRESET_LABELS["12"])
             self.out_path = g.add_text("Output dir", initial_value=self.out_dir or "")
             self.height = g.add_number("Rescale to height (mm, 0=keep)", initial_value=0.0, min=0.0, step=1.0)
+            from .device import cuda_available
+            self.device = g.add_dropdown("Pose network device", options=["auto", "cuda", "cpu"],
+                                         initial_value=self.cfg.device,
+                                         hint="auto: GPU (CUDA) if usable, else CPU"
+                                              f" — CUDA {'available' if cuda_available() else 'NOT available'} here")
             bdet = g.add_button("Detect joints", icon=viser.Icon.SCAN)
             bdet.on_click(lambda _: self._bg(self.detect, True))
             bload = g.add_button("Load cached joints", icon=viser.Icon.FILE_IMPORT)
@@ -174,6 +179,21 @@ class App:
                                                  initial_value=c.relief_angle_deg)
                 self.p_relief_thin = g.add_slider("Skin thinning (mm)", min=0.0, max=1.0, step=0.05,
                                                   initial_value=c.relief_thin)
+            with g.add_folder("Fit, lock-in & test prints"):
+                self.p_limb = g.add_checkbox("Limb-bounded cuts", initial_value=c.limb_bound,
+                                             hint="limb joints stop at a plane beside the limb, so arms/legs "
+                                                  "resting against the body never take torso")
+                self.p_autorel = g.add_checkbox("Egg-cup trim (auto relief)", initial_value=c.auto_relief,
+                                                hint="chamfer the cup rim of joints whose motion is blocked by "
+                                                     "their parent; kept only where the range improves")
+                self.p_lock = g.add_checkbox("Lock-in nubs", initial_value=c.lock,
+                                             hint="tiny bumps on ball pegs / hinge tongues that press into the "
+                                                  "mating surface so joints hold a pose")
+                self.p_lock_i = g.add_number("Nub interference (mm)", initial_value=c.lock_interference,
+                                             step=0.02, min=0.0, max=0.3)
+                self.p_jtests = g.add_checkbox("Export joint test coupons", initial_value=c.joint_tests,
+                                               hint="each joint cut out as a small parent/child(/pin) set in "
+                                                    "OUT/joint_tests/ for a quick fit test print")
             self.p_tsexport = g.add_checkbox("Timestamped STL export", initial_value=c.export_timestamped,
                                              hint="also write every part + pin as its own STL to "
                                                   "OUT/exports/YYYYmmdd-HHMMSS/")
@@ -419,7 +439,13 @@ class App:
         c.relief_angle_deg = float(self.p_relief_ang.value)
         c.relief_thin = float(self.p_relief_thin.value)
         c.export_timestamped = bool(self.p_tsexport.value)
+        c.limb_bound = bool(self.p_limb.value)
+        c.auto_relief = bool(self.p_autorel.value)
+        c.lock = bool(self.p_lock.value)
+        c.lock_interference = float(self.p_lock_i.value)
+        c.joint_tests = bool(self.p_jtests.value)
         c.target_height = self.height.value or None
+        c.device = str(self.device.value)
         out = self.out_path.value.strip()
         path = self.mesh_path
         if self.use_decimated.value and self.mesh is not self.mesh_orig:
@@ -620,6 +646,9 @@ class App:
         job.segment()
         job.build()
         job.validate()
+        if job.cfg.auto_relief:
+            self._status("egg-cup trim: re-checking joints blocked by their parent ...")
+            job.auto_relief()
         job.export()
         ed = job.report.get("export_dir")
         self._status(f"built in {time.time()-t:.0f}s — pass={job.report['pass']}"

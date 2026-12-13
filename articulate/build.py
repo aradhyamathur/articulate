@@ -41,6 +41,44 @@ def sphere(c, r, seg=64):
     return m3.Manifold.sphere(r, seg).translate(np.asarray(c, float))
 
 
+def lock_nubs(js, cfg):
+    """Lock-in nubs (friction detents), returned as (manifold, owner) with
+    owner 'parent' or 'child'.  They protrude through the running clearance
+    and press into the mating surface by cfg.lock_interference, so the joint
+    holds a pose instead of flopping.
+      ball : 4 bumps on the ball peg's equator (perpendicular to the stem) that
+             press into the child's cavity wall
+      hinge: 2 bumps on each face of the child tongue that rub on the forks"""
+    hw, i = js.hw, cfg.lock_interference
+    if hw["type"] == "ball_peg":
+        sd = js.stem_dir if js.stem_dir is not None else -js.n
+        R = _frame(sd)
+        reach = hw["cavity_r"] + i               # outermost point of a nub
+        rn = max(0.18 * hw["ball_r"], 0.2)       # nub radius
+        # centre so that it sits on the ball and reaches `reach`
+        d = reach - rn
+        nubs = [sphere(js.c + d * (np.cos(t) * R[:, 0] + np.sin(t) * R[:, 1]), rn, 24)
+                for t in np.radians([45, 135, 225, 315])]
+        hw.update(lock_nubs=4, lock_nub_r=float(rn), lock_interference=float(i))
+        return m3.Manifold.batch_boolean(nubs, m3.OpType.Add), "parent"
+    if hw["type"] == "pin":
+        a, n = js.a, js.n
+        e = np.cross(n, a)
+        e /= np.linalg.norm(e)
+        # tongue face sits at |s| = w - gap/2, fork face at w + gap/2
+        rn = cfg.gap + i
+        rho = 0.5 * (hw["hole_r_free"] + js.Rk)
+        if rho - rn < hw["hole_r_free"] + 0.2 or rho + rn > js.Rk - cfg.gap:
+            return None, None
+        nubs = []
+        for sgn in (1, -1):
+            for ee in (e, -e):
+                nubs.append(sphere(js.c + sgn * (js.w - cfg.gap / 2) * a + rho * ee, rn, 24))
+        hw.update(lock_nubs=4, lock_nub_r=float(rn), lock_interference=float(i), lock_rho=float(rho))
+        return m3.Manifold.batch_boolean(nubs, m3.OpType.Add), "child"
+    return None, None
+
+
 def joint_hardware(js, solid, envelope=None):
     """Returns (add_to_parent, cut_from_parent, add_to_child, cut_from_child, extra_parts)."""
     hw = js.hw
@@ -117,6 +155,19 @@ def build_parts(seg, specs, solid, cfg, log=print):
             parts[js.parent] = parts[js.parent] + add_p
         if add_c is not None:
             parts[js.child] = parts[js.child] + add_c
+        js.lock = None
+        if getattr(cfg, "lock", False):
+            nub, owner = lock_nubs(js, cfg)
+            if nub is not None:
+                own = js.parent if owner == "parent" else js.child
+                # nub centres lie inside the ball / tongue, so they are always
+                # attached to their own part; never let one touch a third part
+                third = [m for k, m in parts.items() if k not in (js.parent, js.child)]
+                if third:
+                    nub = nub - m3.Manifold.batch_boolean(third, m3.OpType.Add)
+                parts[own] = parts[own] + nub
+                other = js.child if owner == "parent" else js.parent
+                js.lock = nub ^ parts[other]
         for k, v in ex.items():
             extras[k] = v
     dropped = handle_strays(parts, solid, cfg.gap, log=log, obstacles=list(extras.values()), specs=specs)
