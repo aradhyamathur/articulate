@@ -28,6 +28,14 @@ def _log_to(path):
     return log
 
 
+def _detect_child(mesh_path, out, cfg, V, F, scale):
+    """Joint detection in a child process (see Job.detect_joints)."""
+    job = Job(mesh_path, out, cfg)
+    job.proxy = trimesh.Trimesh(V, F, process=False)
+    job.scale = scale
+    job.detect_joints(force=True, in_process=True)
+
+
 class Job:
     def __init__(self, mesh_path, out_dir, cfg: Config | None = None, log=None):
         self.mesh_path = mesh_path
@@ -54,8 +62,33 @@ class Job:
         self.log(f"loaded in {time.time()-t:.1f}s: {len(self.solid_tm.faces)} tris (proxy {len(self.proxy.faces)})")
 
     # ------------------------------------------------------------------
-    def detect_joints(self, force=False):
+    def detect_joints(self, force=False, in_process=None):
+        """Landmarks from joints.json (cached) or multi-view pose detection.
+
+        Detection runs in a child process by default (cfg.detect_subprocess):
+        the pose network's CUDA / cuDNN runtime (~1 GB resident, cannot be
+        unloaded) and the renders are gone when it exits, so segmentation,
+        build and validation start from the loaded mesh only.  The child
+        writes joints.json, which is then loaded like a cached result."""
         path = os.path.join(self.out, "joints.json")
+        if in_process is None:
+            in_process = not getattr(self.cfg, "detect_subprocess", True)
+        if (force or not os.path.exists(path)) and not in_process:
+            import multiprocessing as mp
+
+            self.log("joints: detecting in a child process ...")
+            stale = os.path.getmtime(path) if os.path.exists(path) else None
+            proc = mp.get_context("spawn").Process(
+                target=_detect_child,
+                args=(self.mesh_path, self.out, self.cfg, np.asarray(self.proxy.vertices),
+                      np.asarray(self.proxy.faces), getattr(self, "scale", 1.0)))
+            proc.start()
+            proc.join()
+            fresh = os.path.exists(path) and os.path.getmtime(path) != stale
+            if proc.exitcode == 0 and fresh:
+                return self.detect_joints(force=False, in_process=True)
+            self.log(f"  WARNING detection child failed (exit {proc.exitcode}); detecting in-process")
+            in_process = True
         if os.path.exists(path) and not force:
             d = json.load(open(path))
             f = getattr(self, "scale", 1.0) / d.get("scale", 1.0)  # joints follow a rescale
@@ -84,7 +117,7 @@ class Job:
             return res
 
         R = Renderer(mesh, self.cfg.render_size)
-        det = PoseDetector(mode=self.cfg.pose_mode)
+        det = PoseDetector(mode=self.cfg.pose_mode, device=self.cfg.device, log=self.log)
         sub = mesh.vertices[:: max(1, len(mesh.vertices) // 20000)]
 
         def solve(up, rolls, n_az, elev):
@@ -150,6 +183,11 @@ class Job:
                   open(path, "w"), indent=1)
         R.close()
         self.dets = dets
+        # the pose network (CUDA / CPU sessions) and the hypothesis renders are
+        # not needed after detection; free them before segmentation
+        det = hyps = best = h = None
+        import gc
+        gc.collect()
         return L
 
     def set_landmarks(self, L, complete=True):
@@ -216,11 +254,111 @@ class Job:
         self.report["summary"]["lost_feature_volume"] = self.report["fidelity"]["lost_breakdown"]["lost_feature"]
         self.report["summary"]["uncovered_surface_pct"] = 100 * self.report["fidelity"]["uncovered_surface_fraction"]
         self.report["pass"] = bool(self.report["pass"] and self.report["fidelity"]["ok"])
+        self.report["relief_built"] = {js.name: js.hw.get("relief_deg") for js in self.specs}
+        # the voxelised parts are only needed inside validation; holding them
+        # (one occupancy grid per part) across auto-relief rounds costs GBs
+        self.vscene = None
+        import gc
+        gc.collect()
         self.log(f"validation done in {time.time()-t:.1f}s: pass={self.report['pass']}")
         s = self.report["summary"]
         self.log(f"  summary: {json.dumps(s)}")
 
     # ------------------------------------------------------------------
+    def _short_dofs(self, js):
+        """DOFs of a joint that are below target and stopped by the joint's own
+        parent (cup rim / seam) -> candidates for an egg-cup trim."""
+        rom = self.report["joints"].get(js.name, {}).get("rom", {})
+        if js.kind == "hinge":
+            dofs, target = ["flex"], self.cfg.rom_target_hinge_deg
+        elif js.kind == "ball":
+            dofs, target = ["tilt_a", "tilt_b"], self.cfg.rom_target_ball_deg
+        else:
+            return {}
+        out = {}
+        for k in dofs:
+            r = rom.get(k)
+            if not r:
+                continue
+            span = r["max_deg"] - r["min_deg"]
+            blk = [b["part"] for b in (r.get("blocked_by_max"), r.get("blocked_by_min")) if b]
+            if span < target and js.parent in blk:
+                out[k] = span
+        return out
+
+    def _spans(self, js):
+        rom = self.report["joints"].get(js.name, {}).get("rom", {})
+        return sum(v["max_deg"] - v["min_deg"] for k, v in rom.items()
+                   if isinstance(v, dict) and k != "twist")
+
+    def _rebuild(self):
+        from .rig import _safe_cone
+
+        seg = self.seg
+        seg.region_fields(self.specs)
+        seg.ensure_links_at_cut_level(self.specs)
+        for js in self.specs:
+            if js.stem_dir is not None and js.hw.get("type") == "ball_peg":
+                js.hw["cone_half_angle_deg"] = _safe_cone(seg, js.c, js.stem_dir,
+                                                          js.hw["carve_len"] + self.cfg.min_wall)
+        self.build()
+        self.validate()
+
+    def auto_relief(self):
+        """Egg-cup trim: chamfer the cup rim of joints whose motion is stopped by
+        their own parent, growing the angle per round; keep a change only where
+        it widens the range and no check that passed starts to fail."""
+        import copy
+
+        cfg = self.cfg
+        exhausted = set()
+        for rnd in range(cfg.auto_relief_rounds):
+            cand = {}
+            for js in self.specs:
+                if js.name in exhausted or not self._short_dofs(js):
+                    continue
+                cur = js.hw.get("relief_deg") or (cfg.relief_angle_deg if cfg.relief else None)
+                new = cfg.auto_relief_start_deg if cur is None else cur + cfg.auto_relief_step_deg
+                if new > cfg.auto_relief_max_deg:
+                    exhausted.add(js.name)
+                    continue
+                cand[js.name] = new
+            if not cand:
+                break
+            saved = dict(parts=self.parts, extras=self.extras, dropped=self.dropped, report=self.report,
+                         hw={js.name: copy.deepcopy(js.hw) for js in self.specs},
+                         stem={js.name: js.stem_dir for js in self.specs})
+            before = {js.name: self._spans(js) for js in self.specs}
+            self.log(f"auto relief round {rnd + 1}: " +
+                     ", ".join(f"{k} {v:.0f} deg ({', '.join(f'{d} {s:.0f}' for d, s in self._short_dofs(next(j for j in self.specs if j.name == k)).items())})"
+                               for k, v in cand.items()))
+            for js in self.specs:
+                if js.name in cand:
+                    js.hw["relief_deg"] = cand[js.name]
+            self._rebuild()
+            import gc
+            gc.collect()
+            worse = bool(saved["report"]["pass"]) and not self.report["pass"]
+            gained = {js.name: self._spans(js) - before[js.name] for js in self.specs if js.name in cand}
+            if worse or not any(g > 0 for g in gained.values()):
+                self.log(f"  auto relief round {rnd + 1} reverted ({'a check failed' if worse else 'no ROM gain'})")
+                self.parts, self.extras, self.dropped = saved["parts"], saved["extras"], saved["dropped"]
+                self.report = saved["report"]
+                for js in self.specs:
+                    js.hw, js.stem_dir = saved["hw"][js.name], saved["stem"][js.name]
+                exhausted |= set(cand)
+                continue
+            for jn, g in gained.items():
+                self.log(f"  {jn}: tilt/flex range {'+' if g >= 0 else ''}{g:.0f} deg")
+                if g <= 0:  # no gain for this joint: undo its notch next rebuild
+                    js = next(j for j in self.specs if j.name == jn)
+                    js.hw["relief_deg"] = saved["hw"][jn].get("relief_deg")
+                    exhausted.add(jn)
+        # notches that were undone but are still in the built parts
+        if self.report.get("relief_built") != {js.name: js.hw.get("relief_deg") for js in self.specs}:
+            self._rebuild()
+        self.report["auto_relief"] = {js.name: js.hw["relief_deg"] for js in self.specs if js.hw.get("relief_deg")}
+
     def export(self):
         from .export import export_all
 
@@ -232,5 +370,7 @@ class Job:
         self.segment()
         self.build()
         self.validate()
+        if self.cfg.auto_relief:
+            self.auto_relief()
         self.export()
         return self.report

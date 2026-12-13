@@ -27,10 +27,24 @@ def rolled(view: OrthoView, deg: float) -> OrthoView:
 
 
 class PoseDetector:
-    def __init__(self, mode="balanced", device="cpu"):
+    def __init__(self, mode="balanced", device="auto", log=None):
         from rtmlib import BodyWithFeet
 
-        self.model = BodyWithFeet(mode=mode, backend="onnxruntime", device=device)
+        from .device import resolve_device
+
+        dev = resolve_device(device, log)
+        self.model = BodyWithFeet(mode=mode, backend="onnxruntime", device=dev)
+        # ONNX Runtime silently falls back to CPU if a CUDA session cannot be
+        # created: report the provider that is really used
+        self.device = dev
+        try:
+            provs = [getattr(self.model, k).session.get_providers()[0] for k in ("det_model", "pose_model")]
+            self.device = "cuda" if all(p == "CUDAExecutionProvider" for p in provs) else "cpu"
+        except Exception:
+            pass
+        if log:
+            log(f"  pose network on {self.device.upper()}" +
+                (" (CUDA unavailable, CPU fallback)" if dev == "cuda" and self.device == "cpu" else ""))
 
     def __call__(self, img_bgr):
         kps, sc = self.model(img_bgr)

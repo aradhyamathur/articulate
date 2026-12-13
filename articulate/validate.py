@@ -41,7 +41,13 @@ def part_checks(parts):
     return rep
 
 
-def interference(parts, tol=1e-3):
+def _has_relief(js, cfg):
+    return js.kind != "peg" and bool(cfg.relief or js.hw.get("relief_deg"))
+
+
+def interference(parts, tol=1e-3, allowed=None):
+    """Pairwise overlap volume.  `allowed`: designed interference (lock-in
+    nubs) that is subtracted before measuring."""
     names = list(parts)
     boxes = {n: np.array(parts[n].bounding_box()).reshape(2, 3) for n in names}
     out = []
@@ -51,7 +57,10 @@ def interference(parts, tol=1e-3):
             ba, bb = boxes[a], boxes[b]
             if np.any(ba.max(0) < bb.min(0)) or np.any(bb.max(0) < ba.min(0)):
                 continue
-            v = (parts[a] ^ parts[b]).volume()
+            X = parts[a] ^ parts[b]
+            v = X.volume()
+            if v > tol and allowed is not None:
+                v = (X - allowed).volume()
             if v > tol:
                 out.append(dict(a=a, b=b, volume=v))
     return out
@@ -94,6 +103,19 @@ class VoxelScene:
         return h
 
 
+def _not_lock(js, P, pitch):
+    """Mask of points that are NOT part of a hinge's lock-nub ring (the nubs
+    rub on the forks by design; they must not count as a collision)."""
+    hw = js.hw
+    if not hw.get("lock_nubs") or js.kind != "hinge":
+        return np.ones(len(P), bool)
+    d = P - js.c
+    s = d @ js.a
+    rho = np.linalg.norm(d - s[:, None] * js.a, axis=1)
+    r = hw["lock_nub_r"] + 2 * pitch
+    return ~((np.abs(np.abs(s) - js.w) < r) & (np.abs(rho - hw["lock_rho"]) < r))
+
+
 def rom_sweep(vs, specs, js, cfg):
     """Range of motion per axis/direction until interference exceeds tol."""
     moving = subtree(specs, js.child)
@@ -103,7 +125,7 @@ def rom_sweep(vs, specs, js, cfg):
     # concentric surfaces by construction
     hw_r = js.hw.get("cavity_r", js.hw.get("hole_r_free", js.hw.get("hole_r", 0)))
     keep = np.linalg.norm(P - js.c, axis=1) > (hw_r + 2 * vs.grid.pitch)
-    P = P[keep]
+    P = P[keep & _not_lock(js, P, vs.grid.pitch)]
     static = vs.static(others)
     if js.kind == "hinge":
         axes = {"flex": js.a}
@@ -224,6 +246,7 @@ def disassembly(vs, specs, js, cfg):
     hw_r = js.hw.get("cavity_r", js.hw.get("hole_r", 0)) + 2 * vs.grid.pitch
     if js.kind in ("ball", "peg"):
         P = P[np.linalg.norm(P - js.c, axis=1) > hw_r]
+    P = P[_not_lock(js, P, vs.grid.pitch)]
     static = vs.static([js.parent])
     base = vs.hits(P, static).sum()
     base_hits = vs.hits(P, static)
@@ -257,29 +280,43 @@ def hardware_checks(js, cfg):
     return out
 
 
+def _local(M, c, r):
+    """Part cropped to a cube of half-size r around c, as a (small) trimesh.
+    Point-in-solid tests on the full-resolution part (1M+ triangles) build
+    ray-casting structures of several GB; the crop gives the same answer for
+    points inside the cube at a tiny fraction of the cost."""
+    from .meshio import to_trimesh
+
+    box = m3.Manifold.cube(np.full(3, 2.0 * r)).translate(np.asarray(c, float) - r)
+    loc = M ^ box
+    return to_trimesh(loc) if loc.num_tri() else None
+
+
+def _contains(tm, P):
+    P = np.atleast_2d(P)
+    return np.zeros(len(P), bool) if tm is None else tm.contains(P)
+
+
 def hardware_integrity(parts, extras, specs):
     """Each joint must still be a working joint after all cuts / repairs:
     ball peg inside the parent and free inside the child's cavity; hinge pin
     passing through parent forks and child tongue; parent anchor connected."""
-    from .meshio import to_trimesh
-
-    tms = {k: to_trimesh(v) for k, v in list(parts.items()) + list(extras.items())}
     out = {}
     for js in specs:
         hw = js.hw
         r = dict(ok=True, problems=[])
-        P, C = tms[js.parent], tms[js.child]
         if hw["type"] == "ball_peg":
             c = js.c[None]
-            if not P.contains(c)[0]:
+            R = hw["cavity_r"] + 1.0
+            if not _contains(_local(parts[js.parent], js.c, R), c)[0]:
                 r["problems"].append("ball centre not in parent")
-            if C.contains(c)[0]:
+            if _contains(_local(parts[js.child], js.c, R), c)[0]:
                 r["problems"].append("ball centre inside child (fused)")
             # ball connected to parent main shell?
             comps = parts[js.parent].decompose()
             if len(comps) > 1:
                 big = max(comps, key=lambda m: m.volume())
-                if to_trimesh(big).contains(c)[0] is False:
+                if not _contains(_local(big, js.c, R), c)[0]:
                     r["problems"].append("ball peg on a loose shell")
         elif hw["type"] == "pin":
             pin = extras.get(f"pin_{js.name}")
@@ -292,7 +329,9 @@ def hardware_integrity(parts, extras, specs):
             e2 = np.cross(a, e1)
             rr = hw["hole_r_free"] + 0.25
             ring = np.concatenate([Q + rr * (np.cos(t) * e1 + np.sin(t) * e2) for t in np.linspace(0, 2 * np.pi, 8, endpoint=False)])
-            inP, inC = P.contains(ring), C.contains(ring)
+            R = max(abs(hw["pin_from"]), abs(hw["pin_to"])) + rr + 1.0
+            inP = _contains(_local(parts[js.parent], js.c, R), ring)
+            inC = _contains(_local(parts[js.child], js.c, R), ring)
             r["pin_support"] = dict(parent=float(inP.mean()), child=float(inC.mean()))
             if not inP.any():
                 r["problems"].append("pin not held by parent forks")
@@ -301,7 +340,8 @@ def hardware_integrity(parts, extras, specs):
             if pin is None:
                 r["problems"].append("pin missing")
         elif hw["type"] == "peg":
-            if not P.contains(js.c[None] - js.n[None] * hw["peg_r"])[0]:
+            q = js.c - js.n * hw["peg_r"]
+            if not _contains(_local(parts[js.parent], q, hw["peg_r"] + 1.0), q[None])[0]:
                 r["problems"].append("peg root not in parent")
         r["ok"] = not r["problems"]
         out[js.name] = r
@@ -309,13 +349,16 @@ def hardware_integrity(parts, extras, specs):
 
 
 def _mem():
+    """Current and peak resident memory (for the [mem] log lines)."""
+    d = {}
     try:
         for line in open("/proc/self/status"):
-            if line.startswith("VmHWM"):
-                return f"peak {int(line.split()[1]) / 1e6:.1f} GB"
+            if line.startswith(("VmRSS", "VmHWM")):
+                k, v = line.split(":")
+                d[k] = int(v.split()[0]) / 1e6
     except OSError:
-        pass
-    return ""
+        return ""
+    return f"rss {d.get('VmRSS', 0):.1f} GB, peak {d.get('VmHWM', 0):.1f} GB"
 
 
 def validate(parts, extras, specs, seg, cfg, log=print):
@@ -324,9 +367,18 @@ def validate(parts, extras, specs, seg, cfg, log=print):
     allp.update(extras)
     rep["parts"] = part_checks(allp)
     log("  interference check ...")
-    rep["interference"] = interference(allp)
+    locks = [js.lock for js in specs if getattr(js, "lock", None) is not None]
+    allowed = None
+    if locks:
+        allowed = m3.Manifold.batch_boolean(locks, m3.OpType.Add)
+    rep["interference"] = interference(allp, allowed=allowed)
+    rep["lock"] = {js.name: dict(nubs=js.hw.get("lock_nubs", 0), interference_mm=js.hw.get("lock_interference", 0.0),
+                                 nub_r=js.hw.get("lock_nub_r", 0.0))
+                   for js in specs if js.hw.get("lock_nubs")}
+    log(f"  [mem] after interference: {_mem()}")
     log("  voxelising parts for kinematic checks ...")
     vs = VoxelScene(allp, seg.grid)
+    log(f"  [mem] after voxel scene: {_mem()}")
     rep["joints"] = {}
     for js in specs:
         r = dict(hardware=hardware_checks(js, cfg))
@@ -337,7 +389,9 @@ def validate(parts, extras, specs, seg, cfg, log=print):
         log(f"  {js.name:11s} " + " ".join(f"{k}[{v['min_deg']:.0f},{v['max_deg']:.0f}]"
                                           for k, v in rr.items() if isinstance(v, dict)) +
             f" pull_ok={r['disassembly']['ok']} wall={r['hardware']['wall']:.2f}")
+    log(f"  [mem] after ROM/disassembly: {_mem()}")
     rep["hardware_integrity"] = hardware_integrity(parts, extras, specs)
+    log(f"  [mem] after hardware integrity: {_mem()}")
     for jn, r in rep["hardware_integrity"].items():
         if not r["ok"]:
             log(f"  HARDWARE PROBLEM {jn}: {r['problems']}")
@@ -425,9 +479,10 @@ def fidelity(solid, solid_tm, parts, extras, specs, vs, cfg, log=print, n_sample
             # each core voxel stands for ~ (1 + 6/3) voxels of lost material once dilated
             v = float(sz) * vvox * 3.0
             in_zone = any(np.linalg.norm(cen - js.c) < js.zone_r for js in specs)
+            in_relief = any(np.linalg.norm(cen - js.c) < js.zone_r for js in specs if _has_relief(js, cfg))
             if near_hw(cen, extra=cfg.gap) is not None:
                 classes["hardware"] += v
-            elif cfg.relief and in_zone:
+            elif in_relief:
                 classes["relief"] += v
             elif in_zone:  # clearance where joint surfaces meet (band corners, cup rims)
                 classes["hardware"] += v
@@ -452,9 +507,7 @@ def fidelity(solid, solid_tm, parts, extras, specs, vs, cfg, log=print, n_sample
     tol = cfg.gap + 1.5 * vs.grid.pitch
     miss = d > tol
     def relief_zone(p):
-        if not cfg.relief:
-            return False
-        return any(np.linalg.norm(p - js.c) < 0.75 * js.zone_r for js in specs if js.kind != "peg")
+        return any(np.linalg.norm(p - js.c) < 0.75 * js.zone_r for js in specs if _has_relief(js, cfg))
 
     if miss.any():
         hw_mask = np.array([near_hw(p, extra=2 * vs.grid.pitch, surface=True) is not None for p in P[miss]], bool)

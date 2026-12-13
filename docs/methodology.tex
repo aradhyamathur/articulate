@@ -17,7 +17,7 @@
 
 \title{\textbf{Articulate}: Turning a Static Humanoid Mesh into a\\Printable, Articulated Figure\\[4pt]\large Methodology and Validation}
 \author{vision\_robotics / articulate}
-\date{November 2026}
+\date{December 2026}
 
 \begin{document}
 \maketitle
@@ -36,8 +36,14 @@ pegs, through-pins); and (iv)~verifies the result: every STL is a closed 2-manif
 not interfere, every joint is mechanically intact, every child can be assembled along its
 insertion axis, the range of motion of every degree of freedom is measured, and the
 re-assembled figure is compared with the original mesh to detect lost or added material.
-On an armoured champion model (102\,806 triangles, 50\,mm tall) the 12-joint build passes
-all checks with 0.005\,\% of the original surface uncovered and no lost features.
+Trunk joints are cut with \emph{limb-bounded} cutters, so arms resting against the body do not
+take the torso with them; ball knobs that share a part are sized against each other; cup rims
+are trimmed (``egg-cup'') where a joint's own parent stops it; small lock-in nubs with a
+designed interference make the joints hold a pose; and every joint is also exported as a small
+test coupon. On an armoured champion model (102\,806 triangles, 50\,mm tall) the 12-joint build
+passes all checks with 0.01\,\% of the original surface uncovered and no lost features; a
+1.27\,M-triangle vest-and-hood figure with arms against its body builds with a clean torso.
+A full build peaks at about 3.6\,GB of memory; the pose network runs on the GPU when available.
 \end{abstract}
 
 \tableofcontents
@@ -86,19 +92,21 @@ downstream stages.}
 
 The implementation is a Python package (\code{articulate/}) using \code{manifold3d} for exact
 robust Booleans, \code{trimesh}/\code{pymeshlab} for mesh I/O, repair and decimation,
-\code{scipy}/\code{scikit-image} for voxel processing, \code{rtmlib}+ONNX Runtime for 2D pose
+\code{scipy}/\code{scikit-image} for voxel processing, \code{rtmlib}+ONNX Runtime (CUDA or CPU) for 2D pose
 estimation, \code{pyrender} (EGL) for off-screen rendering and \code{viser} for the browser UI.
 \begin{center}\small
 \begin{tabular}{@{}ll@{}}\toprule
 module & role\\\midrule
 \code{meshio.py} & load, repair to a manifold solid, decimation, STL-safe export\\
 \code{render.py}, \code{pose2d.py} & orthographic multi-view renders, 2D keypoints\\
+\code{device.py} & CUDA/CPU selection for the pose network\\
 \code{joints3d.py} & L/R synchronisation, triangulation, plausibility, sanity checks, annotation completion\\
-\code{rig.py} & joint specifications (centre, normal, hinge axis, knob and hardware sizes)\\
+\code{rig.py} & joint specs: centre, normal, hinge axis, limb bound, knob budget, hardware\\
 \code{segment.py} & voxelisation, seeded watershed, joint fields, connectivity, region fields\\
-\code{build.py} & exact part cutting, joint hardware, stray handling\\
+\code{build.py} & exact part cutting, joint hardware, lock-in nubs, stray handling\\
 \code{validate.py} & manifoldness, interference, integrity, range of motion, disassembly, fidelity\\
-\code{export.py}, \code{ui.py} & outputs, previews, URDF; browser UI\\\bottomrule
+\code{pipeline.py} & stage orchestration, detection subprocess, egg-cup trim loop\\
+\code{export.py}, \code{ui.py} & outputs, joint test coupons, previews, URDF; browser UI\\\bottomrule
 \end{tabular}
 \end{center}
 
@@ -131,6 +139,17 @@ Keypoints come from RTMPose-x (Halpe-26 layout: body, head, neck, pelvis, toes a
 with a YOLOX detector trained on Human-Art (sculptures, cartoons, figurines), via
 \code{rtmlib}. If a view scores below $0.45$, the camera is optionally rolled by
 $90^\circ/270^\circ/180^\circ$, which helps with lying or inverted poses.
+
+\paragraph{Device and process.} The pose network is the only expensive learned component.
+With \code{device=auto} (default) ONNX Runtime is asked for a CUDA session
+(\code{onnxruntime-gpu} with bundled CUDA/cuDNN); the session's actual providers
+are checked and the engine falls back to the CPU provider if CUDA cannot be used. On an RTX
+3070\,Ti laptop GPU a render takes 54\,ms instead of 1030\,ms ($19\times$); keypoints agree with
+the CPU run to $<1$\,px and triangulated landmarks to $<0.5$\,mm, and a full detection with
+five orientation hypotheses drops from about 4\,minutes to about 15\,s. Detection runs in a
+spawned child process that writes \code{joints.json} and exits, so the renderer, the network and
+the CUDA runtime release their memory before segmentation starts (in-process fallback if the
+child fails).
 
 \subsection{Left/right synchronisation}
 A 2D detector can mirror left and right in some views (back views, symmetric armour).
@@ -238,11 +257,66 @@ For each selected joint we compute:
   twists; a large waist knob would hollow out the pelvis where the hip pegs anchor.
 \item \textbf{Zone radius}: $1.6R_k+2h$ for balls, and $1.3\sqrt{(\text{half width}+2h)^2+R_k^2}$
   for hinges.
+\item \textbf{Limb bound} $(\vect{m},R_\text{lim})$ for shoulders and hips
+  (Section~\ref{sec:limbbound}), and the \textbf{knob budget} that caps $R_k$ where several cups
+  share a part (Section~\ref{sec:budget}).
 \item \textbf{Hardware sizes} (Section~\ref{sec:hardware}). If the limb is too thin, a ball
   joint falls back to a twist peg. If even that does not fit, the joint is skipped, and the
   scale factor that would allow it,
   $(w_{\min}+c+r_{\min})/r_\text{in}$, is reported.
 \end{itemize}
+
+\subsection{Limb-bounded cuts}\label{sec:limbbound}
+The child side of a joint used to be the whole half-space $\{h>0\}$. A shoulder normal tilted
+towards the lateral axis is the right cut for a free arm, but when the arm hangs against the
+torso the same plane runs through the flank below the armpit and the arm takes a slab of the
+torso (and of a vest or cape over it) with it. On the 1.27\,M-triangle ``toxic guard'' figure
+each upper arm took about half of the vest (Fig.~\ref{fig:limbbound}). Following the practice of
+cutting a figure with \emph{finite} cutters sized to the measured limb, trunk joints (shoulders
+and hips) get a bounding plane on the limb's medial side.
+
+Let $\vect{b}$ be the bone direction (joint $\to$ elbow/knee), $\vect{q}$ the foot of the
+perpendicular from $\vect{c}$ onto the body axis (hip$\to$chest line), and
+$\vect{m}\propto(\vect{q}-\vect{c})-((\vect{q}-\vect{c})\cdot\vect{b})\vect{b}$ the medial direction.
+In cross-sections at $t\in\{0.2,\dots,0.8\}$ of the bone, rays are cast from the limb's centre
+every $15^\circ$ around $\vect{b}$. Rays pointing away from the body ($\vect{d}\cdot\vect{m}<-0.5$)
+measure the limb's half-width, because a limb resting on the torso has no medial surface to
+hit: $R_\text{lat}=1.15\,\mathrm{median}(\ell)+g$. The bound is only used if there is body
+material to protect: a slab beside the limb (from $R_\text{free}$ to $R_\text{free}+1.5$\,mm along
+$\vect{m}$, the bone's length along $\vect{b}$, the limb's width across, restricted to $h>0$) is
+sampled in the occupancy, and a body fraction below $2\,\%$ means the limb is free. Sampling a
+slab rather than single rays matters: one air crease between sleeve and vest stops a ray even
+though the arm is fused to the vest just above and below it. With the bound the child side is
+\begin{equation}
+H(\vect{x})=\max\big(-h,\ \vect{d}\cdot\vect{m}-R_\text{lim}\big),\qquad R_\text{lim}=\max(R_\text{lat},2h_\text{vox}),
+\end{equation}
+negative inside, and it replaces $-h$ in every joint field below. The knob sphere is still unioned
+into the child, so the ball stays whole even where $R_\text{lim}<R_k$. Free limbs keep the
+unbounded cut, which is rotationally symmetric about $\vect{n}$ (no twist penalty). The bound is
+deliberately not used further down the chains: there the material beside a limb is a third part
+(a held weapon, the other leg), which the CSG restriction already protects, and bounding the
+wrist of the champion's sword hand only cost twist range.
+
+\subsection{Knob budget}\label{sec:budget}
+Knob radii are computed per joint from the local limb radius. In a short pelvis the waist cup
+and both hip cups, or the neck and shoulder cups in a narrow chest, then intersect and leave the
+shared part as a thin shell with nothing to anchor the ball pegs (on the toxic guard figure the
+waist and hip balls overlapped by 2\,mm). For every pair of ball joints whose cups are carved into
+the same parent, with centres $d$ apart, the radii are scaled by a common factor until
+$R_{k,a}+R_{k,b}\le d-g$, but never below $0.8\,r_\text{in}$ (a smaller ``ball'' is just a flat cut);
+if one radius hits its floor the other takes the rest. Three passes settle chains of pairs. On the
+toxic guard this gives waist $4.44\to3.25$, hips $4.4\to2.7$\,mm; on the champion the change is
+negligible (waist $5.02\to5.00$).
+
+\begin{figure}[t]
+\centering
+\includegraphics[width=\linewidth]{figs/toxic_limb_bound.png}
+\caption{Horizontal slices through the torso of the toxic guard (6 joints; orange torso, purple /
+red upper arms, green head, brown thigh). Top: with an unbounded shoulder cut each arm takes
+a strip of the vest down to the waist. Bottom: with the limb-bounded cut the torso and vest stay
+whole.}
+\label{fig:limbbound}
+\end{figure}
 
 %=====================================================================
 \section{Volumetric segmentation}
@@ -255,10 +329,11 @@ occupancy by parity. The pitch $h$ gives 260 voxels on the longest axis
 
 \subsection{Joint fields}
 Each joint has a field $\phi_j(\vect{x})$ whose negative side is the \emph{child}. Let
-$\vect{d}=\vect{x}-\vect{c}$, $h=\vect{d}\cdot\vect{n}$.
-\paragraph{Ball.} The child takes a sphere (``knob'') plus the half-space beyond the cut:
+$\vect{d}=\vect{x}-\vect{c}$, $h=\vect{d}\cdot\vect{n}$, and $H$ the child side of
+Section~\ref{sec:limbbound} ($H=-h$ for an unbounded joint).
+\paragraph{Ball.} The child takes a sphere (``knob'') plus the (bounded) half-space beyond the cut:
 \begin{equation}
-\phi_\text{ball}(\vect{x})=\min\big(-h,\ \|\vect{d}\|-R_k\big).
+\phi_\text{ball}(\vect{x})=\min\big(H,\ \|\vect{d}\|-R_k\big).
 \end{equation}
 The parent therefore holds a cup, and the knob can rotate about $\vect{c}$ without the cut
 faces colliding: spherical surfaces slide on themselves. Collision only starts where limb
@@ -268,7 +343,7 @@ $\tan\theta\gtrsim\sqrt{R_k^2-\rho^2}/\rho$.
 $\rho=\|\vect{d}-s\vect{a}\|$, the central band $|s|<w$ is the child's tongue and the outer
 bands are the parent's forks:
 \begin{align}
-\phi_A&=\min(-h,\ \rho-R_k),\qquad \phi_B=\max(-h,\ R_k-\rho),\qquad \beta=|s|-w,\\
+\phi_A&=\min(H,\ \rho-R_k),\qquad \phi_B=\max(H,\ R_k-\rho),\qquad \beta=|s|-w,\\
 \phi_\text{hinge}&=\min\big(\max(\beta,\phi_A),\ \max(-\beta,\phi_B)\big).
 \end{align}
 All contact surfaces are cylinders about $\vect{a}$ or planes normal to $\vect{a}$, so rotation
@@ -293,7 +368,8 @@ champion's left knee.
   relabelled by the sign of $\phi_j$. A joint only splits parent~$\cup$~child; a third part
   that passes through the zone (a sword, a cable) is untouched.
 \item \textbf{Plane propagation.} Near the joint the cut plane is authoritative.
-  Parent-labelled material on the child side that is connected to the zone's child region
+  Parent-labelled material on the child side ($H<0$, i.e.\ inside the limb bound) that is
+  connected to the zone's child region
   becomes child, and vice versa, within $2.5\times$ (hinge) or $1.5\times$ (ball) the zone radius.
 \item \textbf{Island clean-up.} Every label must be one 6-connected component: orphan
   islands go to the neighbouring label they touch most.
@@ -310,7 +386,12 @@ Labels are extended into the air by nearest-occupied-voxel assignment, so each p
 is a closed volume whose outer surface lies outside the solid and never touches the
 original surface. For each part $i$, a signed field is built from two EDTs,
 $\Phi_i=\big(\mathrm{EDT}(\lnot m_i)-\mathrm{EDT}(m_i)\big)h$ with half-voxel correction, then
-Gaussian-smoothed ($\sigma=0.7$ voxel). Inside each zone the analytic field is blended in with
+Gaussian-smoothed ($\sigma=0.7$ voxel). Only values near the zero level matter, so each field is
+computed in \code{float32} on a crop: the label's bounding box united with the zones of its joints
+(times the plane-propagation factor) plus a margin of $6+\lceil g/h\rceil$ voxels; outside the crop
+the field is a constant ``far'' value. The island repair keeps a running minimum and arg-minimum
+over parts instead of stacking all fields. This made segmentation 35\,\% faster and much smaller in
+memory, with identical parts. Inside each zone the analytic field is blended in with
 a smoothstep weight $\omega$ that ramps over the outer quarter of the zone:
 \begin{equation}
 \Phi_C\leftarrow\omega\max(\Phi_\cup,\phi_j)+(1-\omega)\Phi_C,\quad
@@ -351,6 +432,21 @@ guard, thin pauldron plates were cut through, severed and re-assigned, which blo
 shoulder. The relief is tapered out over the outer 30\,\% of the zone
 ($q\leftarrow q-10(1-\omega)$) and enters both fields as $\Phi\leftarrow\max(\Phi,q)$.
 
+\subsection{Egg-cup trim (automatic per-joint relief)}\label{sec:eggcup}
+The global relief cuts every joint. The egg-cup trim (on by default) only notches the cup rim of
+joints that need it, like an egg cup whose rim is low enough to let the egg tilt. After the first
+validation, a joint is a candidate if a tilt (ball) or flex (hinge) range is below its target
+($60^\circ$ ball, $100^\circ$ hinge) \emph{and} the part that stops it at one of the limits is the
+joint's own parent. Limbs stopped by a third part (an arm hitting the torso, a thigh hitting the
+other thigh) are not helped by a notch and are left alone. Candidates get the chamfer/notch
+$q_j$ above with $\alpha=15^\circ$, but without skin thinning; the region fields, cup
+connectivity, cones, parts and validation are rebuilt. A round is reverted if a check that passed
+now fails or no joint gained range; a joint that gained nothing has its notch removed. Successful
+joints grow by $10^\circ$ per round up to $35^\circ$ (three rounds). The fidelity check books the
+removal per joint as relief. On the champion only the right knee kept a notch ($+10^\circ$
+flex); on the toxic guard nothing was kept, because its limbs are stopped by the body and by each
+other, not by the cups.
+
 %=====================================================================
 \section{Exact geometry}
 \subsection{Part cutting}
@@ -385,6 +481,20 @@ the solid so its ends are flush with the surface. It can be printed, or replaced
 rod or filament of the same diameter.
 \paragraph{Twist peg.} A fallback for thin limbs: a cylindrical post on the parent and a hole
 in the child, giving one degree of freedom.
+\paragraph{Lock-in nubs.} Running clearances let a printed joint flop. Small spherical nubs
+reach through the clearance and press into the mating surface by a designed interference
+$i$ (default 0.08\,mm), so the joint holds a pose by friction and clicks past the nubs:
+\begin{itemize}
+\item \emph{ball:} four nubs of radius $r_n=\max(0.18\,r_b,0.2\,\text{mm})$ on the ball's equator
+  perpendicular to the stem (at $45^\circ,135^\circ,\dots$), centred at $r_\text{cav}+i-r_n$ from
+  $\vect{c}$, so they press $i$ into the child's cavity wall; they belong to the parent;
+\item \emph{hinge:} two nubs on each face of the child's tongue, radius $g+i$, at
+  $s=\pm(w-g/2)$ and $\rho=\frac12(r_\text{hole,free}+R_k)$ on both sides of the pin, so they rub
+  $i$ into the forks; they belong to the child and are skipped if they would reach the pin hole
+  or the knuckle edge.
+\end{itemize}
+Nubs are subtracted from third parts, unioned into their owner, and the designed overlap with
+the mating part is stored, so the verification can tell it from a real interference.
 
 \subsection{Stray shells}
 A cut that grazes thin detail can leave a floating shell inside a part, which would print
@@ -403,7 +513,29 @@ non-manifold edges. Before writing, each such duplicate is nudged by
 $\approx2\times10^{-4}$ of the model size towards its own one-ring centroid. This is invisible,
 but it guarantees a strictly edge-manifold file. Outputs: \code{parts/*.stl} (parts and pins),
 \code{assembly.glb}, \code{rig.json} (joints, axes, hardware), \code{figure.urdf} (revolute
-chains with measured limits), \code{report.json} and \code{preview.png}.
+chains with measured limits), \code{report.json} and \code{preview.png}. Every build is also
+copied to a timestamped folder.
+
+\paragraph{Joint test coupons.} To check the snap-in force, the hold of the lock nubs and the
+fit for a particular printer without printing the whole figure, each joint is also cut out of the
+\emph{finished} parts. The crop is a box in the joint frame: for hinges along $(\vect{e},\vect{a},\vect{n})$
+covering the pin span, forks ($h\le R_k$) on the parent side and the tongue knuckle on the child
+side; for balls along the stem frame, deep enough to contain the stem and its anchor, the knob
+and a short piece of limb on the child side. The parent coupon keeps the shell that contains the
+ball centre. Coupons stay in assembled position with flat crop faces for the print bed and carry
+exactly the cup, peg, channel, holes, relief and nubs of the figure. They are written to
+\code{joint\_tests/} as \code{<joint>\_\_parent\_<part>.stl}, \code{\_\_child\_<part>.stl} and
+\code{\_\_pin.stl}, with \code{JOINT\_TESTS.txt} listing the hardware sizes, and pass the same STL
+checks as the parts (Fig.~\ref{fig:coupons}).
+
+\begin{figure}[t]
+\centering
+\includegraphics[width=0.85\linewidth]{figs/joint_coupons.jpg}
+\caption{Joint test coupons of the toxic guard (parent orange, child blue), assembled and pulled
+apart: left shoulder (ball peg in the chest), left hip (ball peg and cup in the pelvis), left
+knee (forks with pin hole, tongue with lock nubs beside the hole).}
+\label{fig:coupons}
+\end{figure}
 
 %=====================================================================
 \section{Verification}
@@ -412,18 +544,21 @@ chains with measured limits), \code{report.json} and \code{preview.png}.
   consistent winding, every edge used exactly twice, positive volume, and be accepted by
   \code{manifold3d}.
 \item[Rest-pose interference.] Exact pairwise intersection volumes of all parts and pins
-  (bounding-box culled).
+  (bounding-box culled), minus the designed overlap of the lock nubs, which is reported
+  separately (\code{report.json} $\to$ \code{lock}).
 \item[Hardware integrity.] Ball joints: the ball centre is inside the parent, outside the
   child, and on the parent's main shell. Hinges: points on a ring just outside the pin hole,
   at 8 angles $\times$ 41 stations along the axis, must hit both parent forks and child tongue.
-  Pegs: the root lies in the parent.
+  Pegs: the root lies in the parent. Point-in-solid tests run on the parts cropped to a cube
+  around the joint: ray casting against full-resolution parts built acceleration structures of
+  more than 6\,GB.
 \item[Walls.] Analytic walls $r_\text{in}-r_b-c$ and $r_\text{in}-r_p-c$ against $w_{\min}$;
   fork and tongue widths.
 \item[Range of motion.] All parts are voxelised; the child subtree is sampled (eroded by one
   voxel) and rotated about $\vect{c}$ in $10^\circ$ steps, about $\vect{a}$ for hinges and about two
   tilt axes plus twist for balls, until the new hits in the (eroded) static parts exceed
   $0.2\,\%$ of the samples. Points inside the hardware radius are ignored, since those
-  surfaces are concentric by construction. At each limit the engine records \emph{which} part
+  surfaces are concentric by construction, and so are the lock-nub voxels. At each limit the engine records \emph{which} part
   stops the motion and where (e.g.\ ``r\_shoulder tilt: blocked by chest'').
 \item[Self-collision in combined poses.] Single-joint sweeps miss collisions that only occur
   when several joints move together (hand into thigh, forearm into pelvis). We draw 64
@@ -437,15 +572,15 @@ chains with measured limits), \code{report.json} and \code{preview.png}.
   joint-limit region.
 \item[Disassembly.] The child subtree near the joint (within $2\times$ the zone) is translated
   along its insertion axis (the stem axis for balls, $\vect{n}$ otherwise) by up to $2R_k$
-  against the parent. The hardware core is excluded, since the ball snaps through the
-  channel. Blockage is reported with its location.
+  against the parent. The hardware core and the lock nubs are excluded, since the ball snaps
+  through the channel and the nubs click past their mates. Blockage is reported with its location.
 \item[Fidelity vs.\ the original.] (i) Volume accounting: the lost volume
   $|\mathcal{S}\setminus\bigcup\mathcal{P}|$ is exact (Booleans). It is classified on the voxel
   grid: lost voxels are eroded by one voxel, which removes clearance slabs, and each remaining
   thick component is labelled \emph{hardware} (at a joint: sockets, holes, clearance where joint
   surfaces meet), \emph{relief} (Section~\ref{sec:relief}) or \emph{lost feature}. Decomposing
   the exact lost solid instead, a thin network of gaps, exceeded 18\,GB of memory and was
-  replaced; the peak is now about 6\,GB. (ii) Surface coverage: $2\times10^5$ points
+  replaced. (ii) Surface coverage: $2\times10^5$ points
   sampled on the original surface must lie within $g+1.5h$ of the assembly. Uncovered points
   are clustered and located; only hinge pin openings are excused. (iii) Visible additions:
   points sampled on the assembly surface must not lie outside the original solid by more than
@@ -457,43 +592,48 @@ chains with measured limits), \code{report.json} and \code{preview.png}.
 \section{Results}
 \subsection{Armoured champion (12 joints)}
 Input: Meshy remesh, 102\,806 triangles, $36\times32\times50$\,mm, a single shell with genus
-108 and one 4-edge hole. Runtime on a desktop CPU: detection $\approx150$\,s (five orientation
-hypotheses, RTMPose-x), segmentation 89\,s, exact build 9\,s, validation 35\,s.
+108 and one 4-edge hole. Runtime on a laptop (RTX 3070\,Ti GPU): detection $\approx15$\,s
+(five orientation hypotheses, RTMPose-x on CUDA; $\approx150$--230\,s on CPU), segmentation
+35\,s, exact build 7\,s, validation 20\,s, plus one rebuild/validation per egg-cup round.
+Only the shoulders and hips are limb-bounded; the knob budget barely changes this model.
 \begin{table}[h]\centering\small
 \begin{tabular}{@{}llrrlrrl@{}}\toprule
 joint & type & $r_\text{in}$ & $R_k$ & hardware & size & wall & measured ROM ($^\circ$)\\\midrule
-waist & ball & 4.64 & 5.02 & ball peg & $r_b$ 2.51 & 1.98 & tilt $[-10,20],[-30,10]$, twist $[-140,150]$\\
+waist & ball & 4.64 & 5.00 & ball peg & $r_b$ 2.51 & 1.98 & tilt $[-10,20],[-30,10]$, twist $[-140,150]$\\
 neck & ball & 1.55 & 2.02 & ball peg & 0.60 & 0.80 & tilt $[-20,20],[-10,20]$, twist $[-140,150]$\\
 l\_shoulder & ball & 1.99 & 2.59 & ball peg & 1.04 & 0.80 & tilt $[-20,0],[-10,10]$, twist $[-150,150]$\\
-r\_shoulder & ball & 2.39 & 3.10 & ball peg & 1.44 & 0.80 & tilt $0$ (pauldron), twist $[-10,130]$\\
-l\_hip & ball & 2.87 & 3.72 & ball peg & 1.86 & 0.85 & tilt $[-20,0],[-10,70]$, twist $[-150,150]$\\
+r\_shoulder & ball & 2.39 & 3.10 & ball peg & 1.44 & 0.80 & tilt $[0,10]$ (pauldron), twist $[-20,30]$\\
+l\_hip & ball & 2.87 & 3.71 & ball peg & 1.85 & 0.86 & tilt $[-20,0],[-10,70]$, twist $[-150,150]$\\
 r\_hip & ball & 2.74 & 3.56 & ball peg & 1.78 & 0.81 & tilt $[-20,30],[-50,50]$, twist $[-110,80]$\\
 l\_elbow & hinge & 2.15 & 2.80 & pin & $\varnothing$1.29 & 1.36 & flex $[-50,50]$\\
 r\_elbow & hinge & 1.76 & 2.29 & pin & $\varnothing$1.06 & 1.08 & flex $[-60,50]$\\
 l\_knee & hinge & 2.12 & 2.75 & pin & $\varnothing$1.27 & 1.33 & flex $[-30,40]$\\
-r\_knee & hinge & 2.04 & 2.66 & pin & $\varnothing$1.23 & 1.28 & flex $[-20,50]$\\
+r\_knee & hinge & 2.04 & 2.66 & pin & $\varnothing$1.23 & 1.28 & flex $[-30,50]$ (egg-cup $15^\circ$)\\
 l\_wrist & ball & 2.02 & 2.62 & ball peg & 1.07 & 0.80 & tilt $[-20,20],[-10,0]$, twist $[-150,150]$\\
 r\_wrist & peg & 1.39 & 1.80 & twist peg & $r$ 0.44 & 0.80 & twist $[-40,150]$\\\bottomrule
 \end{tabular}
 \caption{Joints of the champion (mm). The right wrist (holding the sword, $r_\text{in}=1.39$\,mm)
 is too thin for a ball peg and falls back to a twist peg. The right shoulder's tilt is blocked
-by the pauldron geometry, not by the joint.}
+by the pauldron geometry, not by the joint; its twist (previously $[-10,130]$) is now stopped by the
+torso flank beside the arm, which the limb-bounded cut correctly leaves on the chest. The sum of all
+DOF ranges is $2750^\circ$ (previously $2830^\circ$). All joints carry four lock nubs.}
 \end{table}
 
 \begin{table}[h]\centering\small
 \begin{tabular}{@{}p{6.2cm}p{8.6cm}@{}}\toprule
 check & result\\\midrule
 parts / pins & 13 / 4\\
-STL files strictly 2-manifold, watertight & 17 / 17\\
+STL files strictly 2-manifold, watertight & 17 / 17 (+ 28 / 28 joint coupons)\\
 rest-pose interfering pairs & 0\\
 broken joints (hardware integrity) & 0\\
 blocked disassembly & 0\\
 stray shells kept & 0\\
-original volume / assembly volume & 6061.6 / 5711.8 mm$^3$\\
-lost volume & 375.9 mm$^3$ (6.2\,\%): gaps 266, joint hardware/clearance 110; lost features 0\\
-non-adjacent self-collisions (64 combined poses) & e.g.\ pelvis\textasciitilde r\_upper\_arm 30\,\%, l\_hand\textasciitilde l\_thigh 8\,\%\\
-uncovered original surface & 0.005\,\% (1 cluster)\\
-visible added surface & 0.037\,\%\\\midrule
+original volume / assembly volume & 6061.6 / 5720.9 mm$^3$\\
+lost volume & 366.8 mm$^3$ (6.1\,\%): gaps 261, joint hardware/clearance 102, relief 4; lost features 0\\
+non-adjacent self-collisions (64 combined poses) & e.g.\ pelvis\textasciitilde l\_upper\_arm 16\,\%, l\_shin\textasciitilde r\_shin 11\,\%, l\_hand\textasciitilde l\_thigh 8\,\%\\
+uncovered original surface & 0.01\,\%\\
+visible added surface & 0.032\,\%\\
+peak memory & 3.6\,GB\\\midrule
 overall & \textbf{pass}\\\bottomrule
 \end{tabular}
 \caption{Validation summary for the champion. The lost volume is the 0.25\,mm clearance between parts
@@ -515,7 +655,8 @@ hinge pins visible.}
 \end{figure}
 
 \subsection{Effect of joint relief}
-Same landmarks, same parameters, with and without \code{--relief} ($\alpha=15^\circ$, $t=0.3$\,mm):
+Same landmarks, same parameters, with and without \code{--relief} ($\alpha=15^\circ$, $t=0.3$\,mm),
+measured before limb bounds, egg-cup trim and lock nubs were added:
 \begin{table}[h]\centering\small
 \begin{tabular}{@{}llrr@{}}\toprule
 joint & DOF & baseline ($^\circ$) & relief ($^\circ$)\\\midrule
@@ -538,6 +679,33 @@ relief, not as lost features.}
 \caption{Left knee with relief: the seam opens towards the surface, allowing $-70^\circ$ instead
 of $-30^\circ$ flexion.}
 \end{figure}
+
+\subsection{Toxic guard: arms against the body (10 joints)}
+Input: 1\,266\,582 triangles (300k-triangle analysis proxy), about 50\,mm tall, a figure in a
+hooded vest whose arms hang close to the torso and whose legs nearly touch. Before the limb bound,
+each upper arm took a strip of the vest down to the waist (Fig.~\ref{fig:limbbound}); the 10-joint
+preset also overlapped the waist and hip balls (centres 6.9\,mm apart, $R_k\approx4.4$\,mm each),
+leaving the pelvis hollow. With the limb-bounded shoulder and hip cuts (bounds 2.9 and
+3.9--4.2\,mm) and the knob budget, the vest and back stay with the torso, the pelvis has a solid
+core, and both shoulders can be pulled off (they were blocked before). Results with fresh
+detection on the GPU: 11 parts and 2 pins, 13/13 STLs watertight and 2-manifold, no interference,
+no broken joints, no blocked disassembly, no lost features, 0.03\,\% uncovered surface, 18 joint
+coupons, pass. The elbows are skipped (forearm $r_\text{in}=1.56$\,mm is too thin for a pinned hinge
+at this size; printing larger allows them). Runtime: load 37\,s (repair of 1.27\,M triangles),
+detection $\approx15$\,s, segmentation 4\,s, build 9\,s, validation 13\,s; peak memory 3.3--3.5\,GB.
+Remaining issues: the thighs interpenetrate in 67\,\% of the random combined poses (the legs are
+almost touching at rest), the egg-cup trim gains nothing (limbs are stopped by the body, not by
+the cups), and the hip and shoulder stems are only weakly anchored where the vest and hood are
+separate shells.
+
+\subsection{Memory}
+The machine used for development has 14\,GB of RAM. Early builds of the 1.27\,M-triangle model
+were killed by the OOM killer. Per-stage resident memory is logged (\code{[mem]} lines); the
+peak went from 9.8\,GB to 3.3\,GB on that model (champion: 6.0 to 3.6\,GB) by
+(i)~point-in-solid tests on parts cropped around each joint instead of the full-resolution parts
+(the single largest item, $>6$\,GB); (ii)~cropped \code{float32} region fields and a running
+arg-minimum (Section~\ref{sec:fields}); (iii)~freeing the voxelised validation scene after use;
+(iv)~running detection in a child process. Builds should still run one at a time.
 
 \subsection{Winged mecha}
 Input: 2\,632\,174 triangles, $62\times58\times50$\,mm, 25 shells, dynamic flying pose with large
@@ -563,7 +731,14 @@ inspection:
 \item kissing vertices produced non-manifold STLs after welding (STL re-load check);
 \item stems routed $13^\circ$ off-axis blocked assembly (disassembly check);
 \item skin thinning cut through thin pauldron plates and blocked a shoulder (range of motion + disassembly);
-\item decomposing the exact lost solid was killed by the OOM killer (moved to voxel classification).
+\item decomposing the exact lost solid was killed by the OOM killer (moved to voxel classification);
+\item arms hanging against the torso took slabs of the vest (fidelity slices, disassembly
+  blocked at the shoulders), which led to the limb-bounded cut;
+\item overlapping waist and hip knobs hollowed the pelvis (segmentation slices),
+  which led to the knob budget;
+\item a limb bound on the champion's sword wrist cost twist range without protecting anything
+  (range of motion), so the bound is now limited to shoulders and hips;
+\item full-resolution point-in-solid checks used more than 6\,GB ([mem] profile).
 \end{itemize}
 
 %=====================================================================
@@ -577,7 +752,10 @@ A \code{viser} browser application (\code{python -m articulate.ui}) exposes the 
   editing; manual annotation with click-to-place mid-limb, auto-advance, removal, completion of
   derived landmarks. Low-confidence skeletons and suspect landmarks are called out.
 \item[Build] gap, hardware clearance, minimum wall, knob factor, snap ratio, voxel
-  resolution, joint relief (enable, notch angle, thinning); build and open results.
+  resolution, joint relief (enable, notch angle, thinning); \emph{fit, lock-in \& test prints}
+  (limb-bounded cuts, egg-cup trim, lock nubs and their interference, joint coupons); timestamped
+  export; build and open results. The Joints tab has a \emph{pose network device} selector
+  (auto/CUDA/CPU).
 \item[Assembly] part visibility; explode slider; per-DOF joint sliders clamped to the measured
   range of motion (forward kinematics over the joint tree); joint markers; in the exploded view,
   hinge pins slide out along their axes with arrows to their snug holes, and arrows show where
@@ -603,13 +781,18 @@ to its ball peg (magenta).}
   (e.g.\ UniRig-style auto-rigging) could provide a second, 2D-independent skeleton hypothesis.
 \item \textbf{Scale.} Joints need $r_\text{in}\gtrsim w_{\min}+c+0.5$\,mm. Small models
   must be printed larger; the engine reports the required factor.
-\item \textbf{Armour-limited motion.} The range of motion is often limited by sculpted armour,
-  not by the joint. Cutting away colliding armour, or moving pauldrons to separate parts, would
-  increase it.
+\item \textbf{Armour-limited motion.} The range of motion is often limited by sculpted armour
+  or by the body itself, not by the joint, and the egg-cup trim only helps where the parent's cup
+  stops the joint. Cutting away colliding armour, or moving pauldrons to separate parts, would
+  increase it. Limbs resting against the body (now cut cleanly) keep a small range in that
+  direction.
+\item \textbf{Lock nubs untested in print.} The 0.08\,mm interference is a starting value; the
+  joint coupons exist to calibrate it per printer and material.
 \item \textbf{Multi-shell torsos.} Cups inside separate armour shells may stay isolated; a
   channel search that may pass through the child's armour would help.
-\item \textbf{Hip anchoring.} The waist knob competes with hip stems for pelvis material; a
-  joint-aware pelvis layout would strengthen the hip pegs.
+\item \textbf{Hip and shoulder anchoring.} The knob budget keeps cups apart, but stems that cross
+  separate armour or clothing shells (vest, hood) remain weakly anchored; a joint-aware torso
+  layout would strengthen them.
 \item \textbf{Clearances.} The defaults (0.25\,mm gap, 0.15\,mm hardware clearance) target resin
   or fine FDM; a printer-calibration preset would help.
 \end{itemize}
@@ -634,6 +817,15 @@ name & default & meaning\\\midrule
 \code{relief\_angle\_deg} & 15 & notch / chamfer half-angle\\
 \code{relief\_thin} & 0.3\,mm & skin thinning near joints\\
 \code{pose\_samples} & 64 & random combined poses for the self-collision check\\
+\code{limb\_bound} & on & limb-bounded shoulder/hip cuts\\
+\code{auto\_relief} & on & egg-cup trim of joints stopped by their own parent\\
+\code{rom\_target\_ball/hinge\_deg} & 60 / 100 & range below which a joint is a trim candidate\\
+\code{auto\_relief\_start/step/max\_deg} & 15 / 10 / 35 & trim angle schedule (3 rounds)\\
+\code{lock} & on & lock-in nubs\\
+\code{lock\_interference} & 0.08\,mm & nub press-in depth\\
+\code{joint\_tests} & on & export joint test coupons\\
+\code{device} & auto & pose network on CUDA if usable, else CPU\\
+\code{detect\_subprocess} & on & run detection in a child process (frees its memory)\\
 \code{n\_views\_az}, elevations & 12; $-15,10,35^\circ$ & render set\\\bottomrule
 \end{tabular}
 \end{center}
@@ -643,6 +835,8 @@ name & default & meaning\\\midrule
 conda activate artic
 python run_articulate.py MESH.stl out/NAME [--preset 6] [--height 150] [--redetect]
 python run_articulate.py MESH.stl out/NAME --relief [--relief-angle 15] [--relief-thin 0.3]
+python run_articulate.py MESH.stl out/NAME --lock-interference 0.05 --device cpu
+#   --no-limb-bound --no-auto-relief --no-lock --no-joint-tests
 python -m articulate.ui --mesh MESH.stl          # http://localhost:8080
 \end{lstlisting}
 
